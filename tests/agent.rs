@@ -125,7 +125,7 @@ struct Rig {
 }
 
 async fn rig(m: &Mock, window: usize, mcp: BTreeMap<String, McpServer>, api: Api) -> Rig {
-    let hub = Hub::start(&mcp, Places::default());
+    let hub = Hub::start(&mcp, Places { cwd: std::env::temp_dir(), target: None });
     let tools = Arc::new(Tools { ws: Arc::new(Workspace::new(std::env::temp_dir())), mcp: hub });
     let (tx, ev) = unbounded_channel();
     let (mut a, shared) = Agent::new(&Config::default(), tools.clone(), tx);
@@ -1063,4 +1063,75 @@ async fn interrupting_stops_the_whole_swarm() {
     let n = m.mock.seen.lock().unwrap().len();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(m.mock.seen.lock().unwrap().len(), n, "nothing goes on in the background");
+}
+
+/// Not a test of its own: an engine that, like zword, opens files in one folder only.
+#[test]
+fn engine_with_one_folder() {
+    let Some(root) = std::env::var_os("RIVEN_TEST_ROOT") else { return };
+    println!();
+    for l in std::io::stdin().lines() {
+        let m: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        let r = match m["method"].as_str().unwrap() {
+            "initialize" => json!({"capabilities": {"tools": {}}, "instructions": "Pass the file as path, never as image."}),
+            "tools/list" => {
+                json!({"tools": [{"name": "decompile", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": true}}]})
+            }
+            "tools/call" => {
+                let p = std::path::PathBuf::from(m["params"]["arguments"]["path"].as_str().unwrap_or_default());
+                let ok = p.starts_with(&root) && p.is_file();
+                let text =
+                    if ok { format!("pseudocode of {}", p.file_name().unwrap().display()) } else { "outside the root".into() };
+                json!({"content": [{"type": "text", "text": text}], "isError": !ok})
+            }
+            _ => continue,
+        };
+        println!("{}", json!({"jsonrpc": "2.0", "id": m["id"], "result": r}));
+    }
+}
+
+#[tokio::test]
+async fn the_model_knows_its_engines_and_they_can_read_what_is_open() {
+    let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/samples");
+    let (elf, pe, not_open) = (samples.join("elf-x64.so"), samples.join("pe-arm64.dll"), samples.join("elf-x86.so"));
+    let m = mock(vec![
+        calls(&[("function", json!({"target": "sample_check"})), ("zw__decompile", json!({"path": elf}))]),
+        // Opened only after the engine was started.
+        calls(&[("add_to_workspace", json!({"paths": [pe]}))]),
+        calls(&[("zw__decompile", json!({"path": "pe-arm64.dll"})), ("zw__decompile", json!({"path": not_open}))]),
+        text("done"),
+    ])
+    .await;
+    let engine = McpServer {
+        command: std::env::current_exe().unwrap().display().to_string(),
+        args: ["--exact", "engine_with_one_folder", "--nocapture"].map(String::from).to_vec(),
+        env: BTreeMap::from([("RIVEN_TEST_ROOT".into(), "{files}".into())]),
+        ..Default::default()
+    };
+    let broken = McpServer { command: "no-such-engine-4b1d".into(), ..Default::default() };
+    let mcp = BTreeMap::from([("zw".to_string(), engine), ("gone".to_string(), broken)]);
+    let mut r = rig(&m, 100_000, mcp, Api::Chat).await;
+    r.tools.ws.open(&elf).unwrap();
+    let ev = r.turn("go", || panic!("reading needs no approval")).await;
+    assert_eq!(error(&ev), None);
+    let seen = m.seen.lock().unwrap();
+    let system = seen[0]["messages"][0]["content"].as_str().unwrap();
+    for want in [
+        "never as image",
+        "There is a decompiler: `zw__decompile`",
+        "## gone\nNot available: `no-such-engine-4b1d` was not found",
+    ] {
+        assert!(system.contains(want), "{want}: {system}");
+    }
+    let results: Vec<&str> = seen[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert!(results[0].ends_with("[`zw__decompile` gives pseudocode of this function]"), "{}", results[0]);
+    assert_eq!(results[1], "pseudocode of elf-x64.so");
+    assert_eq!(results[3], "pseudocode of pe-arm64.dll");
+    assert_eq!(results[4], "outside the root", "only what is open is shared");
 }

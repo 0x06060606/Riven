@@ -157,14 +157,18 @@ The model must support tool calling. With Ollama, raise the context length (`num
 
 ## Engines
 
-Engines are MCP servers. To add zword with access to the folder of the file you open:
+Engines are MCP servers. To add zword with access to the binaries you open:
 
 ```sh
-riven mcp add zword -- zword-mcp --store "{data_dir}/zword" --import-root "{target_dir}" --tools compact
+riven mcp add zword -- zword-mcp --store "{data_dir}/zword" --import-root "{files}" --tools compact
 riven mcp add rea -- npx -y rea-agents mcp
 ```
 
-`{target_dir}`, `{target}`, `{cwd}` and `{data_dir}` are filled in when Riven starts. `riven mcp list` also shows servers you already use in Claude Code or Cursor, and `riven mcp import <name>` copies one.
+`{files}` is for engines that may only read one folder, as zword does. Riven copies a binary of the workspace there when a call names it, also one that was opened later, and points the call at the copy. Nothing else in your folders becomes readable. Copies are removed after a week.
+
+`{target_dir}`, `{target}`, `{cwd}` and `{data_dir}` are filled in when Riven starts, and do not follow files you open later. `riven mcp list` also shows servers you already use in Claude Code or Cursor, and `riven mcp import <name>` copies one.
+
+Riven gives the model each engine's own instructions, says when an engine is not available, and tells it to prefer a decompiler for longer functions. How much it uses an engine still depends on the model.
 
 If an engine crashes, the next call to it starts it again. `/engines` shows the state of each one, and `/engines restart` starts those that failed.
 
@@ -207,7 +211,7 @@ cyber_fallback = "claude-opus-4-8"
 
 [mcp.zword]
 command = "zword-mcp"
-args = ["--import-root", "{target_dir}"]
+args = ["--import-root", "{files}"]
 expose = "auto"             # auto, all or search
 ```
 

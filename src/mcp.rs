@@ -7,7 +7,8 @@
 
 use crate::config::{Expose, McpServer};
 use crate::llm::ToolDef;
-use crate::tools::{Args, Output, Risk};
+use crate::tools::{Args, Output, Risk, clip};
+use crate::workspace::Workspace;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -23,6 +24,10 @@ use tokio_util::sync::CancellationToken;
 
 /// Above this many tools, `expose = "auto"` switches to search.
 const DIRECT_LIMIT: usize = 32;
+/// Longest usage guide of an engine that is passed on to the model.
+const GUIDE: usize = 4000;
+/// In an engine's arguments, a folder with copies of the binaries that are open.
+const FILES: &str = "{files}";
 const PROTOCOL: &str = "2025-06-18";
 
 #[derive(Clone, Debug)]
@@ -51,6 +56,8 @@ struct Server {
     cfg: McpServer,
     status: RwLock<Status>,
     tools: RwLock<Arc<Vec<Tool>>>,
+    /// What the server says about using it.
+    guide: RwLock<String>,
     conn: RwLock<Option<Arc<Conn>>>,
     /// Held while the server is being started again.
     starting: tokio::sync::Mutex<()>,
@@ -106,6 +113,7 @@ impl Places {
             .replace("{cwd}", &self.cwd.to_string_lossy())
             .replace("{target_dir}", &dir.to_string_lossy())
             .replace("{target}", &target.to_string_lossy())
+            .replace(FILES, &files_dir().to_string_lossy())
             .replace("{data_dir}", &crate::config::data_dir().to_string_lossy());
         // `${VAR}` keeps secrets out of the configuration file.
         while let Some(i) = s.find("${")
@@ -130,6 +138,7 @@ impl Hub {
                     cfg: c.clone(),
                     status: RwLock::new(if c.disabled { Status::Disabled } else { Status::Starting }),
                     tools: RwLock::default(),
+                    guide: RwLock::default(),
                     conn: RwLock::default(),
                     starting: Default::default(),
                     places: places.clone(),
@@ -138,6 +147,9 @@ impl Hub {
             })
             .collect();
         let hub = Arc::new(Hub { servers, changed });
+        if hub.servers.iter().any(|s| !s.cfg.disabled && s.wants_files()) {
+            sweep(&files_dir());
+        }
         for s in hub.servers.iter().filter(|s| !s.cfg.disabled) {
             let s = s.clone();
             tokio::spawn(async move { s.start().await });
@@ -181,6 +193,81 @@ impl Hub {
                 stdin.lock().await.take();
             }
         }
+    }
+
+    /// What the model needs to know about the engines, besides their tools.
+    pub fn guide(&self) -> String {
+        let mut o = String::new();
+        for s in self.servers.iter().filter(|s| !s.cfg.disabled) {
+            let n = s.tools.read().unwrap().len();
+            o.push_str(&format!("\n\n## {}\n", s.name));
+            if n == 0 {
+                o.push_str(&match &*s.status.read().unwrap() {
+                    Status::Starting => "Still starting. Its tools appear in a later step.".into(),
+                    Status::Failed(e) => format!(
+                        "Not available: {}. If the task needs it, say so; the analyst can use /engines restart.",
+                        clip(e.clone(), 300)
+                    ),
+                    _ => "It offers no tools.".to_string(),
+                });
+                continue;
+            }
+            o.push_str(&if s.searched(n) {
+                format!("{n} tools, found with `mcp_search` and called with `mcp_call`.")
+            } else {
+                format!("Its tools start with `{}`.", public_name(&s.name, ""))
+            });
+            if s.wants_files() {
+                o.push_str(
+                    " It can read every binary in the workspace: as `path`, give its full path or its name as listed by `workspace`. Add any other file with `add_to_workspace` first.",
+                );
+            }
+            let g = s.guide.read().unwrap();
+            if !g.is_empty() {
+                o.push_str(&format!("\nIts own instructions:\n{g}"));
+            }
+        }
+        if o.is_empty() {
+            return o;
+        }
+        let d = self.decompilers();
+        let d = if d.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nThere is a decompiler: {}. Use it by default to read any function longer than about 30 instructions, and `function` for callers, callees, strings and short code. Check details that matter against the disassembly. If a call fails, correct it from the error and the tool's schema before you give up on the engine.",
+                d.join(", ")
+            )
+        };
+        format!("# Engines\nExternal analysis engines connected to Riven.{d}{o}")
+    }
+
+    /// Tools that turn code into pseudocode, if the model sees them directly.
+    pub fn decompilers(&self) -> Vec<String> {
+        let (direct, _) = self.split();
+        // Reading back a stored result is not decompiling.
+        let v = direct.into_iter().filter(|t| t.raw.to_lowercase().split(['_', '-']).any(|w| w == "decompile"));
+        v.map(|t| format!("`{}`", t.name)).collect()
+    }
+
+    /// Let an engine that is confined to one folder read the open binaries:
+    /// copy those a call names there, and point the call at the copies.
+    pub fn share(&self, ws: &Workspace, name: &str, mut args: Value) -> Result<Value> {
+        let via = name == "mcp_call";
+        let tool = if via { args["name"].as_str().unwrap_or_default().to_string() } else { name.to_string() };
+        if !self.find(&tool).is_some_and(|(s, _)| s.wants_files()) {
+            return Ok(args);
+        }
+        let open: Vec<(PathBuf, String)> = ws.entries().into_iter().map(|e| (e.path, e.label)).collect();
+        if !via {
+            point_at_copies(&mut args, "", &open, &files_dir())?;
+        } else if let Some(inner) = args.get_mut("arguments") {
+            if let Some(s) = inner.as_str() {
+                *inner = crate::tools::parse_args(s)?;
+            }
+            point_at_copies(inner, "", &open, &files_dir())?;
+        }
+        Ok(args)
     }
 
     pub fn all(&self) -> Vec<Tool> {
@@ -323,6 +410,75 @@ impl Hub {
     }
 }
 
+fn files_dir() -> PathBuf {
+    crate::config::data_dir().join("files")
+}
+
+/// Remove copies that have not been needed for a week. A call that needs one
+/// again makes it again.
+fn sweep(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let age = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a > Duration::from_secs(7 * 86_400)) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// Replace every path of an open binary. Models also shorten a `path` to the
+/// name in the workspace list, which is accepted when only one file has it.
+fn point_at_copies(v: &mut Value, key: &str, open: &[(PathBuf, String)], dir: &Path) -> Result<()> {
+    match v {
+        Value::Object(o) => o.iter_mut().try_for_each(|(k, v)| point_at_copies(v, k, open, dir)),
+        Value::Array(a) => a.iter_mut().try_for_each(|v| point_at_copies(v, key, open, dir)),
+        Value::String(s) => {
+            let plain = |s: &str| if cfg!(windows) { s.replace('\\', "/").to_lowercase() } else { s.to_string() };
+            let want = plain(s);
+            let mut hit = open.iter().find(|(p, _)| plain(&p.to_string_lossy()) == want);
+            if hit.is_none() && key == "path" {
+                let name = |p: &Path| p.file_name().map(|n| plain(&n.to_string_lossy()));
+                let only = |f: &dyn Fn(&(PathBuf, String)) -> bool| {
+                    let mut v = open.iter().filter(|e| f(e));
+                    v.next().filter(|_| v.next().is_none())
+                };
+                hit = only(&|e| plain(&e.1) == want).or_else(|| only(&|e| name(&e.0).as_ref() == Some(&want)));
+            }
+            if let Some((p, _)) = hit {
+                *s = copy_of(p, dir)?.to_string_lossy().into_owned();
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// An up-to-date copy of a file, in a folder of its own so that its name stays.
+fn copy_of(p: &Path, dir: &Path) -> Result<PathBuf> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let m = std::fs::metadata(p).with_context(|| format!("cannot read {}", p.display()))?;
+    let mut h = DefaultHasher::new();
+    (p, m.len(), m.modified().ok()).hash(&mut h);
+    let home = dir.join(format!("{:016x}", h.finish()));
+    let to = home.join(p.file_name().unwrap_or_default());
+    if std::fs::metadata(&to).is_ok_and(|c| c.len() == m.len()) {
+        return Ok(to);
+    }
+    std::fs::create_dir_all(&home).with_context(|| format!("cannot create {}", home.display()))?;
+    // Several workers can want the same file at once, so it must appear whole.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = home.join(format!("{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let made = std::fs::File::create(&tmp).and_then(|mut w| std::io::copy(&mut std::fs::File::open(p)?, &mut w));
+    let done = made.and_then(|_| std::fs::rename(&tmp, &to));
+    if let Err(e) = done {
+        let _ = std::fs::remove_file(&tmp);
+        // Another call made it first, and an engine may already be reading it.
+        if !std::fs::metadata(&to).is_ok_and(|c| c.len() == m.len()) {
+            return Err(e).with_context(|| format!("cannot copy {} for the engine", p.display()));
+        }
+    }
+    Ok(to)
+}
+
 fn public_name(server: &str, tool: &str) -> String {
     let clean = |s: &str| -> String {
         s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
@@ -339,6 +495,10 @@ impl Server {
             Expose::All => false,
             Expose::Search => true,
         }
+    }
+
+    fn wants_files(&self) -> bool {
+        self.cfg.args.iter().any(|a| a.contains(FILES)) || self.cfg.env.values().any(|v| v.contains(FILES))
     }
 
     fn live(&self) -> Option<Arc<Conn>> {
@@ -395,6 +555,9 @@ impl Server {
 
     async fn connect(self: &Arc<Self>) -> Result<Status> {
         let places = &self.places;
+        if self.wants_files() {
+            std::fs::create_dir_all(files_dir()).with_context(|| format!("cannot create {}", files_dir().display()))?;
+        }
         let errors: Arc<Mutex<VecDeque<String>>> = Arc::default();
         let conn = Arc::new(match &self.cfg.url {
             Some(u) => Conn::Http {
@@ -453,6 +616,8 @@ impl Server {
             }
         }
         let st = Status::Ready { tools: tools.len(), searched: self.searched(tools.len()) };
+        let guide = hello["instructions"].as_str().unwrap_or_default().trim().to_string();
+        *self.guide.write().unwrap() = clip(guide, GUIDE);
         *self.tools.write().unwrap() = Arc::new(tools);
         *self.conn.write().unwrap() = Some(conn);
         Ok(st)
@@ -701,6 +866,41 @@ mod tests {
         let none = Places { cwd: "/w".into(), target: None };
         assert_eq!(none.fill("{target_dir}"), "/w");
         assert_eq!(none.fill("x${RIVEN_SURELY_UNSET}y"), "xy");
+    }
+
+    #[test]
+    fn only_open_binaries_are_copied_for_an_engine() {
+        let d = tempfile::tempdir().unwrap();
+        let (dir, at) = (d.path().join("files"), |n: &str| d.path().join(n));
+        for n in ["a", "b"] {
+            std::fs::create_dir(at(n)).unwrap();
+            std::fs::write(at(n).join("same.dll"), n).unwrap();
+            std::fs::write(at(n).join(format!("{n}.dll")), "one").unwrap();
+        }
+        let label = |p: &Path| p.strip_prefix(d.path()).unwrap().display().to_string();
+        let open: Vec<_> =
+            ["a/same.dll", "b/same.dll", "a/a.dll"].iter().map(|n| at(n)).map(|p| (p.clone(), label(&p))).collect();
+        let go = |v: Value| {
+            let mut v = v;
+            point_at_copies(&mut v, "", &open, &dir).unwrap();
+            v
+        };
+        let read = |v: &Value| std::fs::read_to_string(v.as_str().unwrap()).unwrap();
+        // Full paths anywhere, also inside the arguments of a passed-on call.
+        let v = go(json!({"arguments": {"path": open[1].0}, "other": [open[0].0]}));
+        assert_eq!((read(&v["arguments"]["path"]), read(&v["other"][0])), ("b".into(), "a".into()));
+        assert!(Path::new(v["other"][0].as_str().unwrap()).starts_with(&dir));
+        assert_eq!(read(&go(json!({"path": open[1].1}))["path"]), "b");
+        assert_eq!(read(&go(json!({"path": "a.dll"}))["path"]), "one");
+        // Ambiguous, not a path, or not open: left as it is.
+        for v in [json!({"path": "same.dll"}), json!({"name": "a.dll"}), json!({"path": at("b/b.dll")})] {
+            assert_eq!(go(v.clone()), v);
+        }
+        // A changed file is copied again; an unchanged one is not.
+        let one = go(json!({"path": "a.dll"}));
+        assert_eq!(go(json!({"path": "a.dll"})), one);
+        std::fs::write(at("a/a.dll"), "changed").unwrap();
+        assert_eq!(read(&go(json!({"path": "a.dll"}))["path"]), "changed");
     }
 
     #[test]

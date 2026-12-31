@@ -178,6 +178,7 @@ impl Tools {
     /// Run one call. Never fails: problems are reported to the model as text.
     pub async fn run(&self, name: &str, args: Value, cancel: &CancellationToken) -> Output {
         let r = if native::has(name) || code::has(name) {
+            let wants_code = name == "function";
             let (ws, tool) = (self.ws.clone(), name.to_string());
             // A panic on a hostile file must not take the session down.
             let mut job = tokio::task::spawn_blocking(move || {
@@ -185,19 +186,39 @@ impl Tools {
             });
             // What writes something is quick, and has to report what it did.
             let writes = code::is_edit(name) || matches!(name, "annotate" | "record_finding" | "mark_rewritten" | "patch_bytes");
-            tokio::select! {
+            let r = tokio::select! {
                 biased;
                 r = &mut job => r.unwrap_or_else(|e| Err(anyhow!("internal error: {}", panic_text(e)))),
                 _ = cancel.cancelled(), if !writes => Err(anyhow!("cancelled by the user; files being opened may still appear in the workspace")),
-            }
+            };
+            r.map(|o| if wants_code { self.offer_pseudocode(o) } else { o })
         } else if system::has(name) {
             system::run(&self.ws.project(), name, &args, cancel).await
         } else if self.mcp.has(name) {
-            self.mcp.run(name, args, cancel).await
+            let (hub, ws, tool) = (self.mcp.clone(), self.ws.clone(), name.to_string());
+            // Copying a large file takes a moment.
+            match tokio::task::spawn_blocking(move || hub.share(&ws, &tool, args)).await {
+                Ok(Ok(args)) => self.mcp.run(name, args, cancel).await,
+                Ok(Err(e)) => Err(e),
+                Err(e) => Err(anyhow!("internal error: {}", panic_text(e))),
+            }
         } else {
             Err(anyhow!("there is no tool named `{name}`"))
         };
         r.unwrap_or_else(|e| Output::error(format!("error: {e:#}")))
+    }
+}
+
+impl Tools {
+    /// Models tend to stay with the first tool that works, so say at the place
+    /// where it matters that there is a better way to read long code.
+    fn offer_pseudocode(&self, mut o: Output) -> Output {
+        const LONG: u64 = 90; // bytes, about 30 instructions
+        let long = o.touched.first().is_some_and(|(lo, hi)| hi - lo > LONG);
+        if let Some(d) = self.mcp.decompilers().first().filter(|_| long) {
+            o.text.push_str(&format!("\n[{d} gives pseudocode of this function]"));
+        }
+        o
     }
 }
 

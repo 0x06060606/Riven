@@ -141,10 +141,10 @@ You are Riven, a reverse engineering agent working in a terminal with a human an
 # Method
 - Start from the question. Orient with the overview, then follow evidence: a string, import, constant or export leads to a function, its callers and its callees.
 - Prefer one precise call over many broad ones. Run independent lookups in parallel in a single step.
-- Use `function` as the main reading tool; it already includes callers, callees and strings.
+- Use `function` to get to know a function; it already includes callers, callees and strings.
 - Name functions with `annotate` once you understand them, so later disassembly reads better. Save conclusions that matter with `record_finding`.
 - Compute with tools. Use `decode` for decryption and encoding, not mental arithmetic.
-- If connected engines offer a decompiler (names such as `zword__decompile`, or found through `mcp_search`), use it for large functions and check important details against the disassembly.
+- Connected engines, listed under Engines if there are any, are part of your tools, not a last resort. Use them where they do better than the built-in ones: decompilation, types and classes, emulation, .NET, Android, firmware.
 
 # Carrying work through
 - Finish what was asked. Do not stop at a milestone to propose a next step that you can take yourself: take it, and mention it in passing. On a large rewrite, move on to the next unfinished function or module.
@@ -317,10 +317,16 @@ impl Agent {
     fn context(&self) -> usize {
         let (tokens, upto) = self.measured;
         if tokens == 0 || upto > self.msgs.len() {
-            let fixed = crate::llm::estimate_tokens(&self.system);
+            let fixed = crate::llm::estimate_tokens(&self.system());
             return fixed + self.msgs.iter().map(msg_tokens).sum::<usize>();
         }
         tokens + self.msgs[upto..].iter().map(msg_tokens).sum::<usize>()
+    }
+
+    /// The system prompt, with what holds for the engines right now.
+    fn system(&self) -> String {
+        let engines = self.tools.mcp.guide();
+        if engines.is_empty() { self.system.clone() } else { format!("{}\n\n{engines}", self.system) }
     }
 
     fn usage(&self) {
@@ -620,7 +626,8 @@ impl Agent {
         cancel: &CancellationToken,
         show: bool,
     ) -> Result<crate::llm::Reply, LlmError> {
-        let req = Request { system: &self.system, msgs, tools };
+        let system = self.system();
+        let req = Request { system: &system, msgs, tools };
         let tx = self.tx.clone();
         client
             .stream(&req, cancel, move |d| {
