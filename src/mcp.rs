@@ -34,7 +34,8 @@ pub struct Tool {
     pub name: String,
     pub description: String,
     pub schema: Value,
-    pub read_only: bool,
+    /// May run without asking, going by what the server declares.
+    pub safe: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,8 +62,18 @@ pub struct Hub {
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 
 enum Conn {
-    Stdio { stdin: Arc<tokio::sync::Mutex<Option<tokio::process::ChildStdin>>>, pending: Pending, next: AtomicU64 },
-    Http { http: reqwest::Client, url: String, headers: BTreeMap<String, String>, session: Mutex<Option<String>>, next: AtomicU64 },
+    Stdio {
+        stdin: Arc<tokio::sync::Mutex<Option<tokio::process::ChildStdin>>>,
+        pending: Pending,
+        next: AtomicU64,
+    },
+    Http {
+        http: reqwest::Client,
+        url: String,
+        headers: BTreeMap<String, String>,
+        session: Mutex<Option<String>>,
+        next: AtomicU64,
+    },
 }
 
 /// Values for `{target_dir}`-style placeholders in server configuration.
@@ -138,10 +149,7 @@ impl Hub {
     pub async fn settle(&self, limit: Duration) {
         let mut w = self.watch();
         let busy = || self.servers.iter().any(|s| *s.status.read().unwrap() == Status::Starting);
-        let _ = tokio::time::timeout(limit, async {
-            while busy() && w.changed().await.is_ok() {}
-        })
-        .await;
+        let _ = tokio::time::timeout(limit, async { while busy() && w.changed().await.is_ok() {} }).await;
     }
 
     /// Close stdin so servers can exit on their own.
@@ -169,10 +177,8 @@ impl Hub {
 
     pub fn defs(&self) -> Vec<ToolDef> {
         let (direct, searched) = self.split();
-        let mut v: Vec<ToolDef> = direct
-            .into_iter()
-            .map(|t| ToolDef { name: t.name, description: t.description, parameters: t.schema })
-            .collect();
+        let mut v: Vec<ToolDef> =
+            direct.into_iter().map(|t| ToolDef { name: t.name, description: t.description, parameters: t.schema }).collect();
         if !searched.is_empty() {
             let mut by: BTreeMap<&str, usize> = BTreeMap::new();
             for t in &searched {
@@ -210,7 +216,7 @@ impl Hub {
             _ => (name, args),
         };
         match self.find(name) {
-            Some((_, t)) if !t.read_only => Risk::Act { what: args.to_string(), scope: name.into() },
+            Some((_, t)) if !t.safe => Risk::Act { what: args.to_string(), scope: name.into() },
             _ => Risk::Safe,
         }
     }
@@ -340,7 +346,10 @@ impl Server {
                         name: public_name(&self.name, raw),
                         description: t["description"].as_str().or(t["title"].as_str()).unwrap_or_default().into(),
                         schema,
-                        read_only: t["annotations"]["readOnlyHint"] == true,
+                        // Engines that keep an analysis cache are not strictly
+                        // read-only, but say that they destroy nothing and stay local.
+                        safe: t["annotations"]["readOnlyHint"] == true
+                            || (t["annotations"]["destructiveHint"] == false && t["annotations"]["openWorldHint"] == false),
                     });
                 }
                 cursor = v["nextCursor"].clone();

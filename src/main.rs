@@ -125,6 +125,14 @@ enum McpCmd {
 }
 
 fn main() -> Result<()> {
+    // `riven … | head` closes the pipe early; that is not an error worth a panic.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        if p.payload_as_str().is_some_and(|s| s.starts_with("failed printing to stdout")) {
+            std::process::exit(0);
+        }
+        report(p);
+    }));
     let cli = Cli::parse();
     // Analysis of hostile files can recurse deeply (demanglers in particular).
     let _ = rayon::ThreadPoolBuilder::new().stack_size(16 << 20).build_global();
@@ -333,7 +341,8 @@ fn mcp(cfg: Config, c: McpCmd) -> Result<()> {
         McpCmd::Import { names } => {
             let all = riven::mcp::importable();
             for n in names {
-                let (_, _, s) = all.iter().find(|i| i.1 == n).with_context(|| format!("no server `{n}` found; see `riven mcp list`"))?;
+                let (_, _, s) =
+                    all.iter().find(|i| i.1 == n).with_context(|| format!("no server `{n}` found; see `riven mcp list`"))?;
                 println!("{n}: added to {}", Config::append("mcp", &n, s)?.display());
             }
         }
@@ -382,7 +391,9 @@ async fn doctor(cfg: Config) -> Result<()> {
     hub.settle(std::time::Duration::from_secs(90)).await;
     for (n, s) in hub.status() {
         let s = match s {
-            Status::Ready { tools, searched } => format!("ok, {tools} tools{}", if searched { " (through mcp_search)" } else { "" }),
+            Status::Ready { tools, searched } => {
+                format!("ok, {tools} tools{}", if searched { " (through mcp_search)" } else { "" })
+            }
             Status::Failed(e) => format!("failed: {e}"),
             Status::Disabled => "disabled".into(),
             Status::Starting => "still starting".into(),

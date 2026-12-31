@@ -64,8 +64,15 @@ pub enum Delta {
     Text(String),
     Reasoning(String),
     /// A tool call is being written; the arguments are not complete yet.
-    CallProgress { name: String, bytes: usize },
-    Retry { attempt: u32, wait: Duration, why: String },
+    CallProgress {
+        name: String,
+        bytes: usize,
+    },
+    Retry {
+        attempt: u32,
+        wait: Duration,
+        why: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -181,11 +188,18 @@ impl Client {
             .iter()
             .filter_map(|m| {
                 let id = m["id"].as_str().or(m["name"].as_str())?.trim_start_matches("models/").to_string();
-                let context = ["context_length", "context_window", "max_model_len", "max_context_length", "max_input_length", "max_input_tokens"]
-                    .iter()
-                    .find_map(|k| m[*k].as_u64())
-                    .or(m["meta"]["n_ctx"].as_u64())
-                    .map(|v| v as usize);
+                let context = [
+                    "context_length",
+                    "context_window",
+                    "max_model_len",
+                    "max_context_length",
+                    "max_input_length",
+                    "max_input_tokens",
+                ]
+                .iter()
+                .find_map(|k| m[*k].as_u64())
+                .or(m["meta"]["n_ctx"].as_u64())
+                .map(|v| v as usize);
                 Some(ModelInfo { id, context })
             })
             .collect();
@@ -260,11 +274,7 @@ impl Client {
         on: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<Reply, Fail> {
         let path = if self.provider.api == Api::Chat { "/chat/completions" } else { "/responses" };
-        let send = self
-            .request(reqwest::Method::POST, path)
-            .header("accept", "text/event-stream")
-            .json(&self.body(req))
-            .send();
+        let send = self.request(reqwest::Method::POST, path).header("accept", "text/event-stream").json(&self.body(req)).send();
         let resp = tokio::select! {
             r = tokio::time::timeout(FIRST_BYTE, send) => match r {
                 Err(_) => return Err(Fail::Transient("the provider did not answer in 10 minutes".into(), None)),
@@ -363,7 +373,11 @@ impl Client {
         let low = e.to_lowercase();
         if is_overflow(400, &low) {
             Fail::Fatal(LlmError::ContextOverflow(e))
-        } else if low.contains("overloaded") || low.contains("rate limit") || low.contains("timeout") || low.contains("server_error") {
+        } else if low.contains("overloaded")
+            || low.contains("rate limit")
+            || low.contains("timeout")
+            || low.contains("server_error")
+        {
             Fail::Transient(e, None)
         } else {
             Fail::Fatal(LlmError::Other(e))
@@ -443,9 +457,7 @@ pub fn estimate_tokens(s: &str) -> usize {
 pub fn msg_tokens(m: &Msg) -> usize {
     8 + match m {
         Msg::User { text } => estimate_tokens(text),
-        Msg::Assistant(a) => {
-            estimate_tokens(&a.text) + a.calls.iter().map(|c| 12 + estimate_tokens(&c.args)).sum::<usize>()
-        }
+        Msg::Assistant(a) => estimate_tokens(&a.text) + a.calls.iter().map(|c| 12 + estimate_tokens(&c.args)).sum::<usize>(),
         Msg::Tool { content, .. } => estimate_tokens(content),
     }
 }

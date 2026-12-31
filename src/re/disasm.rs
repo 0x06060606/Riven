@@ -24,14 +24,7 @@ pub struct Insn {
 struct Names(Arc<Mutex<Vec<(u64, String)>>>);
 
 impl SymbolResolver for Names {
-    fn symbol(
-        &mut self,
-        _: &iced_x86::Instruction,
-        _: u32,
-        _: Option<u32>,
-        address: u64,
-        _: u32,
-    ) -> Option<SymbolResult<'_>> {
+    fn symbol(&mut self, _: &iced_x86::Instruction, _: u32, _: Option<u32>, address: u64, _: u32) -> Option<SymbolResult<'_>> {
         let names = self.0.lock().unwrap();
         names.iter().find(|n| n.0 == address).map(|n| SymbolResult::with_string(address, n.1.clone()))
     }
@@ -80,8 +73,7 @@ fn x86(bin: &Binary, va: u64, code: &[u8], max: usize) -> Vec<Insn> {
         } else {
             imm
         };
-        *names.0.lock().unwrap() =
-            [target, imm].into_iter().flatten().filter_map(|t| bin.label(t).map(|l| (t, l))).collect();
+        *names.0.lock().unwrap() = [target, imm].into_iter().flatten().filter_map(|t| bin.label(t).map(|l| (t, l))).collect();
         let mut text = String::new();
         if i.is_invalid() {
             text.push_str("(bad)");
@@ -109,9 +101,9 @@ fn arm64(bin: &Binary, va: u64, code: &[u8], max: usize) -> Vec<Insn> {
     let sx = |v: u32, bits: u32| ((v << (32 - bits)) as i32 >> (32 - bits)) as i64;
     // Remember ADRP pages so the ADD or LDR that completes one can be resolved.
     let mut page = [None::<u64>; 32];
-    for (n, w) in code.chunks_exact(4).take(max).enumerate() {
+    for (n, w) in code.as_chunks::<4>().0.iter().take(max).enumerate() {
         let pc = va + n as u64 * 4;
-        let word = u32::from_le_bytes(w.try_into().unwrap());
+        let word = u32::from_le_bytes(*w);
         let mut text = match dec.decode(&mut U8Reader::new(w)) {
             Ok(i) => i.to_string(),
             Err(_) => format!(".word {word:#010x}"),

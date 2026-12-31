@@ -58,7 +58,9 @@ async fn mock(steps: Vec<Step>) -> Mock {
                 }
             };
             log.lock().unwrap().push(serde_json::from_slice(&body).unwrap_or(Value::Null));
-            let head = |st: u16, ty: &str| format!("HTTP/1.1 {st} X\r\ncontent-type: {ty}\r\nretry-after: 0\r\nconnection: close\r\n\r\n");
+            let head = |st: u16, ty: &str| {
+                format!("HTTP/1.1 {st} X\r\ncontent-type: {ty}\r\nretry-after: 0\r\nconnection: close\r\n\r\n")
+            };
             match s {
                 Step::Http(st, v) => {
                     c.write_all(format!("{}{v}", head(st, "application/json")).as_bytes()).await.unwrap();
@@ -162,7 +164,11 @@ async fn investigates_a_real_binary() {
     let exe = std::env::current_exe().unwrap();
     let m = mock(vec![
         calls(&[("open_target", json!({"path": exe}))]),
-        calls(&[("functions", json!({"limit": 5})), ("strings", json!({"filter": "riven", "limit": 3})), ("nonsense", json!({}))]),
+        calls(&[
+            ("functions", json!({"limit": 5})),
+            ("strings", json!({"filter": "riven", "limit": 3})),
+            ("nonsense", json!({})),
+        ]),
         text("Done: 0x1000."),
     ])
     .await;
@@ -303,8 +309,10 @@ async fn responses_api_tool_loop() {
 async fn large_mcp_catalogues_go_through_search() {
     let ok = |id: u64, r: Value| Step::Http(200, json!({"jsonrpc": "2.0", "id": id, "result": r}));
     let tools: Vec<Value> = (0..50)
-        .map(|i| json!({"name": format!("tool_{i}"), "description": if i == 7 { "decompile firmware" } else { "other" },
-            "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": i == 7}}))
+        .map(|i| {
+            json!({"name": format!("tool_{i}"), "description": if i == 7 { "decompile firmware" } else { "other" },
+            "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": i == 7}})
+        })
         .collect();
     let srv = mock(vec![
         ok(1, json!({"capabilities": {"tools": {}}})),

@@ -1,0 +1,145 @@
+//! Draws the interface in many states and sizes. The point is that no target,
+//! message or window shape can make it panic or draw outside its area.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use riven::agent::{Agent, Event};
+use riven::config::{Config, State};
+use riven::mcp::{Hub, Places};
+use riven::tools::{Output, Tools, Workspace};
+use riven::tui::app::{App, Ui};
+use serde_json::json;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::unbounded_channel;
+
+const HOSTILE: &str = "\x1b[2J\u{202e}evil\u{200b} 漢字 👩‍👩‍👧 `x` **b\n\n```c\nint a;\n| a | b |\n|--|--|\n| 1 |";
+
+async fn app() -> App {
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let d = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("RIVEN_HOME", d.path()) };
+        d
+    });
+    let tools = Arc::new(Tools {
+        ws: Arc::new(Workspace::default()),
+        mcp: Hub::start(&Default::default(), Places::default()),
+        cwd: std::env::temp_dir(),
+    });
+    let (atx, _) = unbounded_channel();
+    let (_, shared) = Agent::new(&Config::default(), tools.clone(), atx);
+    let (cmd, _) = unbounded_channel();
+    let (tx, _) = unbounded_channel();
+    App::new(Config::default(), State::default(), tools, shared, cmd, tx)
+}
+
+fn frame(a: &mut App, w: u16, h: u16) -> String {
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| a.draw(f)).unwrap();
+    t.backend().buffer().content.iter().map(|c| c.symbol()).collect()
+}
+
+const SIZES: [(u16, u16); 9] = [(1, 1), (30, 10), (31, 11), (60, 12), (99, 24), (100, 14), (121, 33), (200, 60), (320, 90)];
+
+fn key(a: &mut App, c: char) {
+    a.key(KeyEvent::from(KeyCode::Char(c)));
+}
+
+#[tokio::test]
+async fn every_state_at_every_size() {
+    let mut a = app().await;
+    for (w, h) in SIZES {
+        frame(&mut a, w, h);
+    }
+    let b = a.tools.ws.open(&std::env::current_exe().unwrap()).unwrap();
+    a.on(Ui::Opened(b.img.path.clone(), Ok(b.clone())));
+    let f = b.an.functions[b.an.functions.len() / 2].addr;
+    a.on(Ui::Agent(Event::Reasoning(HOSTILE.into())));
+    a.on(Ui::Agent(Event::Text(HOSTILE.into())));
+    a.on(Ui::Agent(Event::MessageEnd));
+    for (i, name) in ["function", "zword__decompile", "mcp_call", "run_command"].into_iter().enumerate() {
+        let args = json!({"target": HOSTILE, "command": HOSTILE, "name": "big__tool", "arguments": {"x": 1}});
+        a.on(Ui::Agent(Event::ToolStart { id: i.to_string(), name: name.into(), args }));
+        for (w, h) in SIZES {
+            frame(&mut a, w, h);
+        }
+        let text = if i == 1 {
+            json!({"pseudocode": "int f() {\n  return 1;\n}", "rows": [{"a": 1}, [2]]}).to_string()
+        } else {
+            HOSTILE.into()
+        };
+        let out = Output { text, ok: i != 2, touched: vec![(f, f + 64)], focus: Some(f), ..Default::default() };
+        a.on(Ui::Agent(Event::ToolEnd { id: i.to_string(), out, took: Duration::from_millis(5) }));
+    }
+    a.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    for (w, h) in SIZES {
+        frame(&mut a, w, h);
+    }
+    frame(&mut a, 160, 40);
+    a.key(KeyEvent::from(KeyCode::Tab));
+    assert!(a.side_focus);
+    for tab in '1'..='6' {
+        key(&mut a, tab);
+        for k in [KeyCode::Down, KeyCode::PageDown, KeyCode::End, KeyCode::Up, KeyCode::Home] {
+            a.key(KeyEvent::from(k));
+            for (w, h) in &SIZES[3..] {
+                // A narrow window hides the panel, which drops its focus.
+                frame(&mut a, *w, *h);
+            }
+            a.side_focus = true;
+        }
+    }
+    for (x, y) in (0..160).step_by(7).flat_map(|x| (0..40).step_by(3).map(move |y| (x, y))) {
+        frame(&mut a, 160, 40);
+        for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left), MouseEventKind::ScrollDown] {
+            a.mouse(MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE });
+        }
+    }
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let what = "rm -rf x\n".repeat(80);
+    a.on(Ui::Agent(Event::Approve { name: "run_command".into(), what, scope: "s".into(), reply: tx }));
+    for (w, h) in SIZES {
+        frame(&mut a, w, h);
+    }
+    assert!(frame(&mut a, 160, 40).contains("more lines to read first"));
+    std::thread::sleep(Duration::from_millis(650));
+    key(&mut a, 'y');
+    assert!(rx.try_recv().is_err(), "a long command must be read to the end before it can be allowed");
+}
+
+#[tokio::test]
+async fn control_characters_never_reach_the_screen() {
+    let mut a = app().await;
+    a.on(Ui::Agent(Event::Text(HOSTILE.into())));
+    a.on(Ui::Agent(Event::Notice(HOSTILE.into())));
+    a.paste(HOSTILE);
+    let s = frame(&mut a, 120, 40);
+    assert!(!s.chars().any(|c| c.is_control() || c == '\u{202e}' || c == '\u{200b}'), "{s}");
+}
+
+#[tokio::test]
+async fn long_sessions_stay_fast() {
+    let mut a = app().await;
+    let b = a.tools.ws.open(&std::env::current_exe().unwrap()).unwrap();
+    a.on(Ui::Opened(b.img.path.clone(), Ok(b)));
+    for i in 0..1500 {
+        a.on(Ui::Agent(Event::Text(format!(
+            "## Part {i}\n\nSome *text* with `code` at 0x140001000.\n\n```asm\n0x1000  mov eax, 1\n```\n"
+        ))));
+        a.on(Ui::Agent(Event::MessageEnd));
+        a.on(Ui::Agent(Event::Notice("note".into())));
+    }
+    frame(&mut a, 180, 50);
+    a.on(Ui::Agent(Event::Text("streaming ".repeat(200))));
+    let mut term = Terminal::new(TestBackend::new(180, 50)).unwrap();
+    let t = Instant::now();
+    for _ in 0..50 {
+        a.on(Ui::Agent(Event::Text("more ".into())));
+        term.draw(|f| a.draw(f)).unwrap();
+    }
+    let per = t.elapsed() / 50;
+    eprintln!("frame time with 3000 blocks: {per:?}");
+    assert!(per < Duration::from_millis(16), "{per:?} per frame");
+}

@@ -20,8 +20,21 @@ pub fn has(name: &str) -> bool {
 }
 
 pub const NAMES: &[&str] = &[
-    "open_target", "overview", "functions", "function", "disassemble", "xrefs", "call_graph", "strings", "imports",
-    "read_bytes", "search_bytes", "decode", "annotate", "record_finding", "patch_bytes",
+    "open_target",
+    "overview",
+    "functions",
+    "function",
+    "disassemble",
+    "xrefs",
+    "call_graph",
+    "strings",
+    "imports",
+    "read_bytes",
+    "search_bytes",
+    "decode",
+    "annotate",
+    "record_finding",
+    "patch_bytes",
 ];
 
 pub fn defs() -> Vec<ToolDef> {
@@ -32,37 +45,83 @@ pub fn defs() -> Vec<ToolDef> {
     };
     let t = json!({"type": "string", "description": TARGET});
     vec![
-        def("open_target", "Open a binary and make it the current target. Analyses it and returns an overview.",
-            json!({"path": {"type": "string"}}), &["path"]),
-        def("overview", "Summary of the current target: format, sections with entropy, hardening, detected algorithms and packers, capabilities suggested by imports, and names and findings saved earlier. Start here.",
-            json!({}), &[]),
-        def("functions", "List functions with size, caller count and name.",
+        def(
+            "open_target",
+            "Open a binary and make it the current target. Analyses it and returns an overview.",
+            json!({"path": {"type": "string"}}),
+            &["path"],
+        ),
+        def(
+            "overview",
+            "Summary of the current target: format, sections with entropy, hardening, detected algorithms and packers, capabilities suggested by imports, and names and findings saved earlier. Start here.",
+            json!({}),
+            &[],
+        ),
+        def(
+            "functions",
+            "List functions with size, caller count and name.",
             page(json!({
                 "filter": {"type": "string", "description": "Case-insensitive regex on the name"},
                 "sort": {"type": "string", "enum": ["address", "size", "callers"]}
-            })), &[]),
-        def("function", "Everything about one function in one call: callers, callees, strings, and annotated disassembly. Accepts any address inside the function.",
-            page(json!({"target": t})), &["target"]),
-        def("disassemble", "Disassemble from an exact address, whether or not it is a known function.",
-            json!({"target": t, "count": {"type": "integer", "description": "Instructions, default 40"}}), &["target"]),
-        def("xrefs", "Every reference to an address, string, import or function: calls, jumps, reads, writes and pointers in data. Import names cover their thunks.",
-            page(json!({"target": t})), &["target"]),
-        def("call_graph", "Tree of callers or callees around a function.",
+            })),
+            &[],
+        ),
+        def(
+            "function",
+            "Everything about one function in one call: callers, callees, strings, and annotated disassembly. Accepts any address inside the function.",
+            page(json!({"target": t})),
+            &["target"],
+        ),
+        def(
+            "disassemble",
+            "Disassemble from an exact address, whether or not it is a known function.",
+            json!({"target": t, "count": {"type": "integer", "description": "Instructions, default 40"}}),
+            &["target"],
+        ),
+        def(
+            "xrefs",
+            "Every reference to an address, string, import or function: calls, jumps, reads, writes and pointers in data. Import names cover their thunks.",
+            page(json!({"target": t})),
+            &["target"],
+        ),
+        def(
+            "call_graph",
+            "Tree of callers or callees around a function.",
             json!({"target": t,
                 "direction": {"type": "string", "enum": ["callees", "callers"]},
-                "depth": {"type": "integer", "description": "1 to 6, default 2"}}), &["target"]),
-        def("strings", "Search ASCII and UTF-16 strings. Shows the functions that use each one.",
+                "depth": {"type": "integer", "description": "1 to 6, default 2"}}),
+            &["target"],
+        ),
+        def(
+            "strings",
+            "Search ASCII and UTF-16 strings. Shows the functions that use each one.",
             page(json!({"filter": {"type": "string", "description": "Case-insensitive regex on the text"},
-                "referenced": {"type": "boolean", "description": "Only strings that code refers to"}})), &[]),
-        def("imports", "Imported functions by library with the number of references, plus exports.",
-            json!({"filter": {"type": "string", "description": "Case-insensitive regex"}}), &[]),
-        def("read_bytes", "Read raw bytes as a hex dump, or as an array of integers or pointers.",
+                "referenced": {"type": "boolean", "description": "Only strings that code refers to"}})),
+            &[],
+        ),
+        def(
+            "imports",
+            "Imported functions by library with the number of references, plus exports.",
+            json!({"filter": {"type": "string", "description": "Case-insensitive regex"}}),
+            &[],
+        ),
+        def(
+            "read_bytes",
+            "Read raw bytes as a hex dump, or as an array of integers or pointers.",
             json!({"target": t, "length": {"type": "integer", "description": "Bytes, default 128, at most 4096"},
-                "as": {"type": "string", "enum": ["hex", "u8", "u16", "u32", "u64", "pointers"]}}), &["target"]),
-        def("search_bytes", "Find a byte pattern. `??` matches any byte.",
+                "as": {"type": "string", "enum": ["hex", "u8", "u16", "u32", "u64", "pointers"]}}),
+            &["target"],
+        ),
+        def(
+            "search_bytes",
+            "Find a byte pattern. `??` matches any byte.",
             json!({"pattern": {"type": "string", "description": "For example `48 8b ?? 24 08`"},
-                "limit": {"type": "integer"}}), &["pattern"]),
-        def("decode", "Transform bytes without running code: decrypt or decode data from the target or given inline. Use this instead of computing by hand.",
+                "limit": {"type": "integer"}}),
+            &["pattern"],
+        ),
+        def(
+            "decode",
+            "Transform bytes without running code: decrypt or decode data from the target or given inline. Use this instead of computing by hand.",
             json!({
                 "target": {"type": "string", "description": format!("Read input here. {TARGET}")},
                 "length": {"type": "integer", "description": "Bytes to read at target"},
@@ -71,19 +130,31 @@ pub fn defs() -> Vec<ToolDef> {
                 "steps": {"type": "array", "description": "Applied in order", "items": {"type": "object", "properties": {
                     "op": {"type": "string", "enum": ["xor", "add", "sub", "rol", "ror", "not", "reverse", "rc4", "base64", "hex", "inflate", "xor_brute"]},
                     "key": {"type": "string", "description": "Hex (`0x41`, `de ad be ef`) or `text:secret`"}},
-                    "required": ["op"]}}}), &["steps"]),
-        def("annotate", "Name an address or attach a comment. Shown in every later disassembly and saved for future sessions. Rename functions as soon as you understand them.",
-            json!({"target": t, "name": {"type": "string"}, "comment": {"type": "string"}}), &["target"]),
-        def("record_finding", "Save a conclusion worth keeping, with the address that proves it.",
+                    "required": ["op"]}}}),
+            &["steps"],
+        ),
+        def(
+            "annotate",
+            "Name an address or attach a comment. Shown in every later disassembly and saved for future sessions. Rename functions as soon as you understand them.",
+            json!({"target": t, "name": {"type": "string"}, "comment": {"type": "string"}}),
+            &["target"],
+        ),
+        def(
+            "record_finding",
+            "Save a conclusion worth keeping, with the address that proves it.",
             json!({"title": {"type": "string"}, "detail": {"type": "string"}, "target": t,
                 "severity": {"type": "string", "enum": ["info", "low", "medium", "high", "critical"]},
                 "confidence": {"type": "string", "enum": ["confirmed", "inferred"], "description": "confirmed only when read directly from code or bytes"}}),
-            &["title", "confidence"]),
-        def("patch_bytes", "Write a patched copy of the target. The original is never changed. Needs approval.",
+            &["title", "confidence"],
+        ),
+        def(
+            "patch_bytes",
+            "Write a patched copy of the target. The original is never changed. Needs approval.",
             json!({"output": {"type": "string", "description": "Path of the new file"},
                 "patches": {"type": "array", "items": {"type": "object", "properties": {
                     "target": {"type": "string"}, "bytes": {"type": "string", "description": "Hex"}}, "required": ["target", "bytes"]}}}),
-            &["output", "patches"]),
+            &["output", "patches"],
+        ),
     ]
 }
 
@@ -126,7 +197,11 @@ fn rows(shown: usize, offset: usize, total: usize) -> String {
 
 fn need_code(b: &Binary) -> Result<()> {
     if !b.supports_disasm() {
-        bail!("the built-in engine cannot disassemble {} ({}). Strings, bytes and imports still work; use an MCP engine for code.", b.img.arch_name, b.img.kind);
+        bail!(
+            "the built-in engine cannot disassemble {} ({}). Strings, bytes and imports still work; use an MCP engine for code.",
+            b.img.arch_name,
+            b.img.kind
+        );
     }
     Ok(())
 }
@@ -134,7 +209,15 @@ fn need_code(b: &Binary) -> Result<()> {
 pub fn overview(b: &Binary) -> String {
     let i = &b.img;
     let mut o = String::new();
-    let _ = writeln!(o, "{}\npath: {}\nkind: {}\nsize: {} bytes\nsha256: {}", i.file_name(), i.path.display(), i.kind, i.data.len(), i.sha256);
+    let _ = writeln!(
+        o,
+        "{}\npath: {}\nkind: {}\nsize: {} bytes\nsha256: {}",
+        i.file_name(),
+        i.path.display(),
+        i.kind,
+        i.data.len(),
+        i.sha256
+    );
     if i.format != Format::Raw {
         let _ = writeln!(o, "image base: {:#x}", i.base);
     }
@@ -149,8 +232,15 @@ pub fn overview(b: &Binary) -> String {
         let _ = writeln!(o, "hardening: {}", h.join(", "));
     }
     let _ = writeln!(
-        o, "analysis: {} functions, {} instructions, {} xrefs, {} strings, {} imports, {} exports in {:.0?}",
-        b.an.functions.len(), b.an.instructions, b.an.to.len(), b.an.strings.len(), i.imports.len(), i.exports.len(), b.took
+        o,
+        "analysis: {} functions, {} instructions, {} xrefs, {} strings, {} imports, {} exports in {:.0?}",
+        b.an.functions.len(),
+        b.an.instructions,
+        b.an.to.len(),
+        b.an.strings.len(),
+        i.imports.len(),
+        i.exports.len(),
+        b.took
     );
     let _ = writeln!(o, "\nsections (address, size, permissions, entropy):");
     for s in i.sections.iter().take(40) {
@@ -163,7 +253,13 @@ pub fn overview(b: &Binary) -> String {
         let _ = writeln!(o, "\nsignals:");
         for s in &b.signals {
             let at: Vec<String> = s.at.iter().map(|a| b.place(*a)).collect();
-            let _ = writeln!(o, "  [{}] {}{}", s.class, s.name, if at.is_empty() { String::new() } else { format!(" at {}", at.join(", ")) });
+            let _ = writeln!(
+                o,
+                "  [{}] {}{}",
+                s.class,
+                s.name,
+                if at.is_empty() { String::new() } else { format!(" at {}", at.join(", ")) }
+            );
         }
     }
     if !b.caps.is_empty() {
@@ -184,13 +280,26 @@ pub fn overview(b: &Binary) -> String {
     if !n.findings.is_empty() {
         let _ = writeln!(o, "\nfindings so far:");
         for f in &n.findings {
-            let _ = writeln!(o, "  [{}, {}] {}{}", f.severity, f.confidence, f.title, f.addr.map_or(String::new(), |a| format!(" at {a:#x}")));
+            let _ = writeln!(
+                o,
+                "  [{}, {}] {}{}",
+                f.severity,
+                f.confidence,
+                f.title,
+                f.addr.map_or(String::new(), |a| format!(" at {a:#x}"))
+            );
         }
     }
     if i.format == Format::Raw {
-        let _ = writeln!(o, "\nNot a native executable the built-in engine parses. Strings, bytes and search work; use an MCP engine for its contents.");
+        let _ = writeln!(
+            o,
+            "\nNot a native executable the built-in engine parses. Strings, bytes and search work; use an MCP engine for its contents."
+        );
     } else if i.kind.contains(".NET") {
-        let _ = writeln!(o, "\nManaged code: the interesting logic is CIL, which native disassembly does not show. Prefer an MCP engine that reads .NET.");
+        let _ = writeln!(
+            o,
+            "\nManaged code: the interesting logic is CIL, which native disassembly does not show. Prefer an MCP engine that reads .NET."
+        );
     }
     o
 }
@@ -241,22 +350,41 @@ fn function(b: &Binary, a: Args) -> Result<Output> {
     let Some(f) = b.function_at(va) else {
         if let Some(i) = b.img.imports.iter().find(|i| i.slot == va && va != 0) {
             let c: Vec<String> = b.callers(va).iter().map(|c| b.place(*c)).collect();
-            return Ok(Output::text(format!("{} is imported from {}; its code is not in this file.\ncallers ({}): {}", i.name, i.lib, c.len(), join(&c, 40))));
+            return Ok(Output::text(format!(
+                "{} is imported from {}; its code is not in this file.\ncallers ({}): {}",
+                i.name,
+                i.lib,
+                c.len(),
+                join(&c, 40)
+            )));
         }
         bail!("{want} ({va:#x}) is not inside a known function. Try disassemble or read_bytes.");
     };
     let code = b.disasm_fn(f);
-    let targets: BTreeSet<u64> =
-        code.iter().filter_map(|i| i.target).filter(|t| *t > f.addr && *t < f.end).collect();
+    let targets: BTreeSet<u64> = code.iter().filter_map(|i| i.target).filter(|t| *t > f.addr && *t < f.end).collect();
     let back = code.iter().filter(|i| i.target.is_some_and(|t| t <= i.addr && t >= f.addr)).count();
     let mut o = String::new();
-    let _ = writeln!(o, "{} at {:#x}–{:#x}: {} bytes, {} instructions, {} branch targets, {} backward branches",
-        b.label(f.addr).unwrap_or_default(), f.addr, f.end, f.end - f.addr, code.len(), targets.len(), back);
+    let _ = writeln!(
+        o,
+        "{} at {:#x}–{:#x}: {} bytes, {} instructions, {} branch targets, {} backward branches",
+        b.label(f.addr).unwrap_or_default(),
+        f.addr,
+        f.end,
+        f.end - f.addr,
+        code.len(),
+        targets.len(),
+        back
+    );
     let named = |v: Vec<u64>| v.iter().map(|c| b.place(*c)).collect::<Vec<_>>();
     let (up, down) = (named(b.callers(f.addr)), named(b.callees(f)));
     let _ = writeln!(o, "callers ({}): {}", up.len(), join(&up, 20));
     let _ = writeln!(o, "calls ({}): {}", down.len(), join(&down, 50));
-    let ptrs: Vec<String> = b.xrefs_to(f.addr, f.addr + 1).iter().filter(|x| matches!(x.kind, XKind::Ptr | XKind::Ref)).map(|x| b.place(x.from)).collect();
+    let ptrs: Vec<String> = b
+        .xrefs_to(f.addr, f.addr + 1)
+        .iter()
+        .filter(|x| matches!(x.kind, XKind::Ptr | XKind::Ref))
+        .map(|x| b.place(x.from))
+        .collect();
     if !ptrs.is_empty() {
         let _ = writeln!(o, "address taken at ({}): {}", ptrs.len(), join(&ptrs, 10));
     }
@@ -288,6 +416,11 @@ fn disassemble(b: &Binary, a: Args) -> Result<Output> {
     let Some(last) = code.last() else { bail!("no file-backed bytes at {va:#x}") };
     let end = last.addr + last.len as u64;
     let mut o = format!("{} ({va:#x})\n", b.place(va));
+    if let Some(f) = b.function_at(va)
+        && let Some(i) = b.disasm_fn(f).iter().find(|i| va > i.addr && va < i.addr + i.len as u64)
+    {
+        let _ = writeln!(o, "[warning: this is inside the instruction at {:#x}, so the first lines are probably wrong]", i.addr);
+    }
     code.iter().for_each(|i| insn_line(&mut o, i));
     Ok(Output::text(o).at(va, end))
 }
@@ -349,17 +482,20 @@ fn strings(b: &Binary, a: Args) -> Result<Output> {
     let re = regex(&a)?;
     let used = a.flag("referenced");
     let (off, lim) = (a.num("offset", 0), a.num("limit", 60).clamp(1, 500));
-    let hits: Vec<_> = b
-        .an
-        .strings
-        .iter()
-        .filter(|s| re.as_ref().is_none_or(|r| r.is_match(&b.text(**s))))
-        .filter(|s| !used || !b.xrefs_to(s.va, s.va + s.len as u64).is_empty())
-        .collect();
+    let hits: Vec<_> =
+        b.an.strings
+            .iter()
+            .filter(|s| re.as_ref().is_none_or(|r| r.is_match(&b.text(**s))))
+            .filter(|s| !used || !b.xrefs_to(s.va, s.va + s.len as u64).is_empty())
+            .collect();
     let mut o = String::new();
     let page: Vec<_> = hits.iter().skip(off).take(lim).collect();
     for s in &page {
-        let mut by: Vec<String> = b.xrefs_to(s.va, s.va + s.len as u64).iter().map(|x| b.function_at(x.from).map_or_else(|| b.place(x.from), |f| b.place(f.addr))).collect();
+        let mut by: Vec<String> = b
+            .xrefs_to(s.va, s.va + s.len as u64)
+            .iter()
+            .map(|x| b.function_at(x.from).map_or_else(|| b.place(x.from), |f| b.place(f.addr)))
+            .collect();
         by.dedup();
         let by = if by.is_empty() { String::new() } else { format!("  <- {}", join(&by, 4)) };
         let _ = writeln!(o, "{:#x}  {}{by}", s.va, b.quoted(***s, 200));
@@ -434,7 +570,10 @@ fn read_bytes(b: &Binary, a: Args) -> Result<Output> {
                 let at = va + i * w;
                 let p = b.img.ptr(at).unwrap_or(0);
                 let to = if p != 0 && b.img.section_at(p).is_some() {
-                    b.string_at(p).filter(|s| s.va == p && !b.img.is_exec(p)).map(|s| b.quoted(s, 80)).unwrap_or_else(|| b.place(p))
+                    b.string_at(p)
+                        .filter(|s| s.va == p && !b.img.is_exec(p))
+                        .map(|s| b.quoted(s, 80))
+                        .unwrap_or_else(|| b.place(p))
                 } else {
                     String::new()
                 };
@@ -451,7 +590,7 @@ fn read_bytes(b: &Binary, a: Args) -> Result<Output> {
 fn search_bytes(b: &Binary, a: Args) -> Result<Output> {
     let pat = a.str("pattern")?;
     let compact: String = pat.replace("0x", "").chars().filter(|c| !c.is_whitespace() && *c != ',').collect();
-    if compact.is_empty() || !compact.is_ascii() || compact.len() % 2 != 0 {
+    if compact.is_empty() || !compact.is_ascii() || !compact.len().is_multiple_of(2) {
         bail!("`{pat}` is not a byte pattern; write two hex digits per byte, such as `48 8b ?? 08`");
     }
     let mut re = String::from("(?s-u)");
@@ -590,18 +729,25 @@ pub fn transform(mut d: Vec<u8>, steps: &[Value]) -> Result<(Vec<u8>, String)> {
             }
             "xor_brute" => {
                 let score = |k: u8| {
-                    d.iter().map(|b| match b ^ k {
-                        b' ' | b'a'..=b'z' => 3i64,
-                        b'A'..=b'Z' | b'0'..=b'9' => 2,
-                        0x20..0x7f | b'\n' | b'\r' | b'\t' | 0 => 1,
-                        _ => -4,
-                    }).sum::<i64>()
+                    d.iter()
+                        .map(|b| match b ^ k {
+                            b' ' | b'a'..=b'z' => 3i64,
+                            b'A'..=b'Z' | b'0'..=b'9' => 2,
+                            0x20..0x7f | b'\n' | b'\r' | b'\t' | 0 => 1,
+                            _ => -4,
+                        })
+                        .sum::<i64>()
                 };
                 let mut ks: Vec<(i64, u8)> = (0..=255).map(|k| (score(k), k)).collect();
                 ks.sort_by_key(|k| std::cmp::Reverse(k.0));
                 let _ = writeln!(notes, "single-byte xor candidates:");
                 for (_, k) in ks.iter().take(4) {
-                    let t: String = d.iter().take(60).map(|b| b ^ k).map(|b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
+                    let t: String = d
+                        .iter()
+                        .take(60)
+                        .map(|b| b ^ k)
+                        .map(|b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
+                        .collect();
                     let _ = writeln!(notes, "  {k:#04x}: {t}");
                 }
                 let k = ks[0].1;
@@ -632,7 +778,8 @@ fn decode(b: &Binary, a: Args) -> Result<Output> {
     let steps = a.0["steps"].as_array().cloned().unwrap_or_default();
     let (d, notes) = transform(input, &steps)?;
     let text = String::from_utf8_lossy(&d);
-    let clean = !d.is_empty() && text.chars().filter(|c| c.is_control() && !c.is_whitespace() || *c == '\u{fffd}').count() * 10 < d.len();
+    let clean =
+        !d.is_empty() && text.chars().filter(|c| c.is_control() && !c.is_whitespace() || *c == '\u{fffd}').count() * 10 < d.len();
     let cut = d.len().min(1024);
     out.text = format!("{notes}{} bytes\n{}{}", d.len(), hexdump(0, &d[..cut]), if cut < d.len() { "…\n" } else { "" });
     if clean {
@@ -710,7 +857,12 @@ fn patch_bytes(b: &Binary, a: Args, cwd: &Path) -> Result<Output> {
         }
         let old: Vec<String> = d[off..off + new.len()].iter().map(|b| format!("{b:02x}")).collect();
         d[off..off + new.len()].copy_from_slice(&new);
-        let _ = writeln!(log, "{va:#x}: {} -> {}", old.join(" "), new.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+        let _ = writeln!(
+            log,
+            "{va:#x}: {} -> {}",
+            old.join(" "),
+            new.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+        );
         o = o.at(va, va + new.len() as u64);
     }
     use std::io::Write as _;

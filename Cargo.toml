@@ -2,7 +2,6 @@
 name = "riven"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
 description = "An AI harness for reverse engineering, with a fast terminal UI and a built-in native analysis engine."
 repository = "https://github.com/0x06060606/Riven"
 readme = "README.md"

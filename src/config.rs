@@ -12,8 +12,7 @@ pub fn config_dir() -> PathBuf {
     if let Some(h) = std::env::var_os("RIVEN_HOME") {
         return h.into();
     }
-    directories::ProjectDirs::from("", "", "riven")
-        .map_or_else(|| PathBuf::from(".riven"), |d| d.config_dir().to_path_buf())
+    directories::ProjectDirs::from("", "", "riven").map_or_else(|| PathBuf::from(".riven"), |d| d.config_dir().to_path_buf())
 }
 
 pub fn data_dir() -> PathBuf {
@@ -84,7 +83,12 @@ pub const PRESETS: &[Preset] = &[
     Preset { id: "openai", label: "OpenAI", url: "https://api.openai.com/v1", env: &["OPENAI_API_KEY"] },
     Preset { id: "openrouter", label: "OpenRouter", url: "https://openrouter.ai/api/v1", env: &["OPENROUTER_API_KEY"] },
     Preset { id: "anthropic", label: "Anthropic", url: "https://api.anthropic.com/v1", env: &["ANTHROPIC_API_KEY"] },
-    Preset { id: "gemini", label: "Google Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", env: &["GEMINI_API_KEY", "GOOGLE_API_KEY"] },
+    Preset {
+        id: "gemini",
+        label: "Google Gemini",
+        url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        env: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+    },
     Preset { id: "xai", label: "xAI", url: "https://api.x.ai/v1", env: &["XAI_API_KEY"] },
     Preset { id: "deepseek", label: "DeepSeek", url: "https://api.deepseek.com/v1", env: &["DEEPSEEK_API_KEY"] },
     Preset { id: "groq", label: "Groq", url: "https://api.groq.com/openai/v1", env: &["GROQ_API_KEY"] },
@@ -95,7 +99,12 @@ pub const PRESETS: &[Preset] = &[
     Preset { id: "moonshot", label: "Moonshot", url: "https://api.moonshot.ai/v1", env: &["MOONSHOT_API_KEY"] },
     Preset { id: "zai", label: "Z.ai", url: "https://api.z.ai/api/paas/v4", env: &["ZAI_API_KEY"] },
     Preset { id: "huggingface", label: "Hugging Face", url: "https://router.huggingface.co/v1", env: &["HF_TOKEN"] },
-    Preset { id: "abliteration", label: "abliteration.ai", url: "https://api.abliteration.ai/v1", env: &["ABLIT_KEY", "ABLITERATION_API_KEY"] },
+    Preset {
+        id: "abliteration",
+        label: "abliteration.ai",
+        url: "https://api.abliteration.ai/v1",
+        env: &["ABLIT_KEY", "ABLITERATION_API_KEY"],
+    },
     Preset { id: "ollama", label: "Ollama", url: "http://localhost:11434/v1", env: &[] },
     Preset { id: "lmstudio", label: "LM Studio", url: "http://localhost:1234/v1", env: &[] },
     Preset { id: "llamacpp", label: "llama.cpp", url: "http://localhost:8080/v1", env: &[] },
@@ -356,7 +365,7 @@ mod tests {
     fn every_preset_resolves() {
         let c = Config::default();
         for p in PRESETS {
-            assert_eq!(c.provider(p.id).is_ok(), true);
+            assert!(c.provider(p.id).is_ok());
         }
         assert!(c.provider("nope").is_err());
     }

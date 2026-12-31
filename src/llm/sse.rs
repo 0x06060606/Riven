@@ -46,7 +46,8 @@ mod tests {
 
     #[test]
     fn any_split_gives_the_same_events() {
-        let s = "data: {\"a\":\"é漢\"}\r\n\r\n: ping\n\nevent: x\ndata: {\"b\":2}\n\ndata: {\"c\":3}\ndata: [DONE]\n\n".as_bytes();
+        let s =
+            "data: {\"a\":\"é漢\"}\r\n\r\n: ping\n\nevent: x\ndata: {\"b\":2}\n\ndata: {\"c\":3}\ndata: [DONE]\n\n".as_bytes();
         let want = vec!["{\"a\":\"é漢\"}", "{\"b\":2}", "{\"c\":3}", "[DONE]"];
         for n in 1..s.len() {
             let mut p = Parser::default();

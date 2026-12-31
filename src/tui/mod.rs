@@ -21,12 +21,13 @@ use anyhow::Result;
 use app::{App, Ui};
 use crossterm::event::{self, Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::{execute, terminal};
-use futures_util::{FutureExt, StreamExt};
+use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::{Write, stdout};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -195,7 +196,7 @@ async fn events(app: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Ui>
             _ = tokio::time::sleep(wait) => dirty = true,
         }
         // Take everything that is ready, then draw once.
-        while let Some(Some(e)) = stream.next().now_or_never() {
+        while let Some(Some(e)) = ready(&mut stream).await {
             batch.push(e?);
         }
         for _ in 0..4096 {
@@ -207,6 +208,19 @@ async fn events(app: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Ui>
         burst.feed(app, batch);
     }
     Ok(())
+}
+
+/// The next event if there is one already. This must poll with the task's own
+/// waker: the stream keeps the first waker it sees, so polling with a no-op one
+/// (`now_or_never`) would leave an idle UI deaf to the next key.
+async fn ready(s: &mut EventStream) -> Option<Option<std::io::Result<Event>>> {
+    std::future::poll_fn(|cx| {
+        Poll::Ready(match s.poll_next_unpin(cx) {
+            Poll::Ready(e) => Some(e),
+            Poll::Pending => None,
+        })
+    })
+    .await
 }
 
 /// Terminals without bracketed paste, including the Windows console, deliver
@@ -229,7 +243,11 @@ impl Burst {
             {
                 Some(*c)
             }
-            Event::Key(KeyEvent { code: KeyCode::Enter, modifiers: KeyModifiers::NONE, kind, .. }) if *kind != KeyEventKind::Release => Some('\n'),
+            Event::Key(KeyEvent { code: KeyCode::Enter, modifiers: KeyModifiers::NONE, kind, .. })
+                if *kind != KeyEventKind::Release =>
+            {
+                Some('\n')
+            }
             _ => None,
         };
         let batch: Vec<Event> =

@@ -191,7 +191,8 @@ fn pasted_lines_do_not_submit() {
 
 #[test]
 fn typing_does_not_answer_an_approval() {
-    let (url, _) = provider(vec![vec![call("run_command", json!({"command": "echo no"}))], vec![json!({"content": "ok, skipped"})]]);
+    let (url, _) =
+        provider(vec![vec![call("run_command", json!({"command": "echo no"}))], vec![json!({"content": "ok, skipped"})]]);
     let t = Term::start(&url, &[]);
     t.wait("Drop a file here");
     t.keys("go\r");
@@ -200,7 +201,7 @@ fn typing_does_not_answer_an_approval() {
     // The first key after a pause counts, so start with one that means nothing.
     t.keys("today anyway");
     assert!(t.text().contains("Run this command?"), "{}", t.text());
-    t.keys("n");
+    t.keys("\x1b");
     t.wait("ok, skipped");
     t.quit();
 }

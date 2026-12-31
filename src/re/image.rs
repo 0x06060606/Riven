@@ -68,10 +68,7 @@ impl Section {
         va >= self.va && va - self.va < self.vsize.max(self.fsize as u64)
     }
     pub fn perms(&self) -> String {
-        [(self.r, 'r'), (self.w, 'w'), (self.x, 'x')]
-            .iter()
-            .map(|(on, c)| if *on { *c } else { '-' })
-            .collect()
+        [(self.r, 'r'), (self.w, 'w'), (self.x, 'x')].iter().map(|(on, c)| if *on { *c } else { '-' }).collect()
     }
 }
 
@@ -460,8 +457,7 @@ impl Image {
         if let Some((rva, _)) = dir(13) {
             for i in 0..4096u64 {
                 let Some(o) = off(rva as u64 + i * 32) else { break };
-                let (Some(attr), Some(nm), Some(iat), Some(int)) =
-                    (rd.u32(o), rd.u32(o + 4), rd.u32(o + 12), rd.u32(o + 16))
+                let (Some(attr), Some(nm), Some(iat), Some(int)) = (rd.u32(o), rd.u32(o + 4), rd.u32(o + 12), rd.u32(o + 16))
                 else {
                     break;
                 };
@@ -481,8 +477,7 @@ impl Image {
             match self.arch {
                 Arch::X64 => {
                     for i in 0..(size as usize / 12) {
-                        let (Some(s), Some(e), Some(u)) =
-                            (rd.u32(o + i * 12), rd.u32(o + i * 12 + 4), rd.u32(o + i * 12 + 8))
+                        let (Some(s), Some(e), Some(u)) = (rd.u32(o + i * 12), rd.u32(o + i * 12 + 4), rd.u32(o + i * 12 + 8))
                         else {
                             break;
                         };
@@ -661,11 +656,8 @@ impl Image {
             let step = if is64 { 16 } else { 8 };
             for i in 0..(size as usize / step) {
                 let o = off as usize + i * step;
-                let (t, v) = if is64 {
-                    (rd.u64(o), rd.u64(o + 8))
-                } else {
-                    (rd.u32(o).map(u64::from), rd.u32(o + 4).map(u64::from))
-                };
+                let (t, v) =
+                    if is64 { (rd.u64(o), rd.u64(o + 8)) } else { (rd.u32(o).map(u64::from), rd.u32(o + 4).map(u64::from)) };
                 match (t, v) {
                     (Some(1), Some(v)) => self.libs.extend(rd.cstr(so.0 as usize + v as usize)),
                     (Some(0), _) | (None, _) => break,
@@ -706,13 +698,7 @@ impl Image {
 
     /// Lay out a relocatable object and apply its relocations in a copy, so calls
     /// and data references resolve the way they would after linking.
-    fn link_object(
-        &mut self,
-        f: &object::File,
-        data: &[u8],
-        bases: &HashMap<usize, u64>,
-        extern_base: u64,
-    ) -> Option<Vec<u8>> {
+    fn link_object(&mut self, f: &object::File, data: &[u8], bases: &HashMap<usize, u64>, extern_base: u64) -> Option<Vec<u8>> {
         let mut out = data.to_vec();
         let mut sym_va: HashMap<usize, u64> = HashMap::new();
         let mut next = extern_base.next_multiple_of(0x1000);
@@ -901,13 +887,10 @@ impl Image {
                 self.unwind.push((addr, 0));
             }
         }
-        let canary = self.imports.iter().any(|i| i.name == "__stack_chk_fail")
-            || self.stubs.iter().any(|s| s.1 == "__stack_chk_fail");
-        self.hardening = vec![
-            ("PIE".into(), flags & 0x20_0000 != 0),
-            ("Stack canary".into(), canary),
-            ("Code signature".into(), signed),
-        ];
+        let canary =
+            self.imports.iter().any(|i| i.name == "__stack_chk_fail") || self.stubs.iter().any(|s| s.1 == "__stack_chk_fail");
+        self.hardening =
+            vec![("PIE".into(), flags & 0x20_0000 != 0), ("Stack canary".into(), canary), ("Code signature".into(), signed)];
     }
 
     // ---- address space -----------------------------------------------------
@@ -928,10 +911,7 @@ impl Image {
     }
 
     pub fn off_to_va(&self, off: usize) -> Option<u64> {
-        self.sections
-            .iter()
-            .find(|s| off >= s.off && off - s.off < s.fsize)
-            .map(|s| s.va + (off - s.off) as u64)
+        self.sections.iter().find(|s| off >= s.off && off - s.off < s.fsize).map(|s| s.va + (off - s.off) as u64)
     }
 
     /// File-backed bytes at `va`, cut at the end of the section.

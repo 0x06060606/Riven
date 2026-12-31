@@ -32,7 +32,11 @@ impl Meta {
     pub fn new(cwd: String) -> Meta {
         let t = crate::re::image::utc(now());
         let stamp: String = t.chars().filter(char::is_ascii_digit).collect();
-        Meta { id: format!("{}-{}-{:04x}", &stamp[..8], &stamp[8..14], crate::llm::chat::fresh() & 0xffff), cwd, ..Default::default() }
+        Meta {
+            id: format!("{}-{}-{:04x}", &stamp[..8], &stamp[8..14], crate::llm::chat::fresh() & 0xffff),
+            cwd,
+            ..Default::default()
+        }
     }
 }
 

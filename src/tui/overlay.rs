@@ -248,11 +248,8 @@ impl Prompt {
         let h = (6 + note.len() as u16).min(screen.height);
         let a = Rect { x: screen.x + (screen.width - w) / 2, y: screen.y + (screen.height - h) / 3, width: w, height: h };
         panel(buf, screen, a, &self.title, t);
-        let shown = if matches!(self.ask, Ask::Key(_)) {
-            "•".repeat(self.input.text.chars().count())
-        } else {
-            self.input.text.clone()
-        };
+        let shown =
+            if matches!(self.ask, Ask::Key(_)) { "•".repeat(self.input.text.chars().count()) } else { self.input.text.clone() };
         let room = w as usize - 8;
         let tail: String = shown.chars().skip(shown.chars().count().saturating_sub(room)).collect();
         let l = Line::from(vec![Span::styled("❯ ", t.a()), Span::styled(tail, t.t()), Span::styled("▍", t.a())]);
@@ -292,7 +289,9 @@ impl Approval {
             KeyCode::Char('y' | 'Y') if self.seen => return Some(Decision::Once),
             KeyCode::Char('a' | 'A') if self.seen => return Some(Decision::Always),
             KeyCode::Char('n' | 'N') | KeyCode::Esc => return Some(Decision::No),
-            KeyCode::Down | KeyCode::PageDown | KeyCode::Char(' ' | 'j') => self.scroll += if k.code == KeyCode::Down { 1 } else { 6 },
+            KeyCode::Down | KeyCode::PageDown | KeyCode::Char(' ' | 'j') => {
+                self.scroll += if k.code == KeyCode::Down { 1 } else { 6 }
+            }
             KeyCode::Up | KeyCode::PageUp | KeyCode::Char('k') => {
                 self.scroll = self.scroll.saturating_sub(if k.code == KeyCode::Up { 1 } else { 6 })
             }

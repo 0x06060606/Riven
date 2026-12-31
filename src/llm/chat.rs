@@ -207,8 +207,6 @@ impl Acc {
     }
 }
 
-
-
 impl Accumulate for Acc {
     fn push(&mut self, v: &Value, out: &mut Vec<Delta>) -> Result<(), String> {
         if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
@@ -324,7 +322,8 @@ mod tests {
     fn think_tags_split_anywhere() {
         let full = "<think>a < b</think>\n\nanswer <think> stays";
         for n in 1..full.len() {
-            let ev: Vec<Value> = full.as_bytes().chunks(n).map(|c| delta(json!({"content": std::str::from_utf8(c).unwrap()}))).collect();
+            let ev: Vec<Value> =
+                full.as_bytes().chunks(n).map(|c| delta(json!({"content": std::str::from_utf8(c).unwrap()}))).collect();
             let (r, _) = run(&ev);
             assert_eq!(r.msg.reasoning, "a < b", "chunk {n}");
             assert_eq!(r.msg.text, "answer <think> stays", "chunk {n}");
@@ -350,7 +349,9 @@ mod tests {
         let (r, _) = run(&[
             delta(json!({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "x", "arguments": {"k": 1}}}]})),
             delta(json!({"tool_calls": [{"index": 0, "id": "b", "function": {"name": "y"}}]})),
-            delta(json!({"tool_calls": [{"function": {"name": "z", "arguments": "{}"}, "extra_content": {"google": {"thought_signature": "s"}}}]})),
+            delta(
+                json!({"tool_calls": [{"function": {"name": "z", "arguments": "{}"}, "extra_content": {"google": {"thought_signature": "s"}}}]}),
+            ),
         ]);
         let c = &r.msg.calls;
         assert_eq!(c.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["x", "y", "z"]);
@@ -370,7 +371,9 @@ mod tests {
 
     #[test]
     fn whole_message_and_errors() {
-        let (r, _) = run(&[json!({"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}})]);
+        let (r, _) = run(&[
+            json!({"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}}),
+        ]);
         assert_eq!(r.msg.text, "hi");
         assert_eq!(r.usage.unwrap().input, 3);
         assert!(Acc::default().push(&json!({"error": {"message": "boom"}}), &mut vec![]).is_err());

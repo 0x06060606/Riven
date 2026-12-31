@@ -1,9 +1,9 @@
 //! The conversation: a list of blocks, each rendered once and cached.
 
 use super::highlight;
+use super::markdown;
 use super::text::{chop, clean, count, duration, fit, wrap};
 use super::theme::{Theme, c, mix};
-use super::markdown;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -280,7 +280,10 @@ pub fn gist(name: &str, args: &Value) -> String {
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     };
-    let keys = ["target", "command", "path", "filter", "pattern", "query", "name", "title", "address", "function", "text", "hex", "output"];
+    let keys = [
+        "target", "command", "path", "filter", "pattern", "query", "name", "title", "address", "function", "text", "hex",
+        "output",
+    ];
     let main = keys.iter().find_map(|k| one(&a[*k]).filter(|s| !s.is_empty()));
     let main = main.or_else(|| a.as_object().and_then(|o| o.values().find_map(one))).unwrap_or_default();
     clean(main.lines().next().unwrap_or("")).trim().into()

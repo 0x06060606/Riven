@@ -28,14 +28,36 @@ pub enum Event {
     Steered(String),
     Text(String),
     Reasoning(String),
-    CallProgress { name: String, bytes: usize },
+    CallProgress {
+        name: String,
+        bytes: usize,
+    },
     MessageEnd,
-    ToolStart { id: String, name: String, args: Value },
-    ToolEnd { id: String, out: Output, took: Duration },
-    Approve { name: String, what: String, scope: String, reply: oneshot::Sender<Decision> },
-    Usage { total: Usage, context: usize },
+    ToolStart {
+        id: String,
+        name: String,
+        args: Value,
+    },
+    ToolEnd {
+        id: String,
+        out: Output,
+        took: Duration,
+    },
+    Approve {
+        name: String,
+        what: String,
+        scope: String,
+        reply: oneshot::Sender<Decision>,
+    },
+    Usage {
+        total: Usage,
+        context: usize,
+    },
     Notice(String),
-    TurnEnd { error: Option<String>, cancelled: bool },
+    TurnEnd {
+        error: Option<String>,
+        cancelled: bool,
+    },
 }
 
 pub enum Cmd {
@@ -95,7 +117,10 @@ Lead with the answer, then the evidence. Be brief and concrete. Use Markdown; pu
 pub fn system_prompt(cfg: &Config, cwd: &std::path::Path) -> String {
     let mut s = format!(
         "{SYSTEM}\n\n# Environment\nWorking directory: {}\nPlatform: {} {}\nDate: {}",
-        cwd.display(), std::env::consts::OS, std::env::consts::ARCH, &crate::re::image::utc(session::now())[..10]
+        cwd.display(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &crate::re::image::utc(session::now())[..10]
     );
     if let Some(i) = &cfg.instructions {
         s.push_str("\n\n# Instructions from the analyst\n");
@@ -347,9 +372,7 @@ impl Agent {
         client
             .stream(&req, cancel, move |d| {
                 let e = match d {
-                    Delta::Retry { attempt, wait, why } => {
-                        Event::Notice(format!("{why}. Retry {attempt} in {:.0?}", wait))
-                    }
+                    Delta::Retry { attempt, wait, why } => Event::Notice(format!("{why}. Retry {attempt} in {:.0?}", wait)),
                     _ if !show => return,
                     Delta::Text(t) => Event::Text(t),
                     Delta::Reasoning(t) => Event::Reasoning(t),
@@ -367,8 +390,7 @@ impl Agent {
         while i < calls.len() {
             // Changing the target must not race with calls that read it.
             let alone = |c: &crate::llm::Call| {
-                c.name == "open_target"
-                    || parse_args(&c.args).is_ok_and(|a| self.tools.risk(&c.name, &a) != Risk::Safe)
+                c.name == "open_target" || parse_args(&c.args).is_ok_and(|a| self.tools.risk(&c.name, &a) != Risk::Safe)
             };
             let mut n = 1;
             if !alone(&calls[i]) {
@@ -392,7 +414,11 @@ impl Agent {
         if let Risk::Act { what, scope } = risk {
             let mode = *self.approval.read().unwrap();
             let denied = |why: &str| {
-                self.emit(Event::ToolStart { id: c.id.clone(), name: c.name.clone(), args: parse_args(&c.args).unwrap_or_default() });
+                self.emit(Event::ToolStart {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    args: parse_args(&c.args).unwrap_or_default(),
+                });
                 let out = Output::error(why);
                 self.emit(Event::ToolEnd { id: c.id.clone(), out: Output::error(why), took: Duration::ZERO });
                 out
@@ -416,7 +442,9 @@ impl Agent {
                         self.allowed.insert(scope);
                     }
                     Decision::No => {
-                        return denied("the user declined this action. Do not retry it; continue another way or ask what they prefer.");
+                        return denied(
+                            "the user declined this action. Do not retry it; continue another way or ask what they prefer.",
+                        );
                     }
                 }
             }

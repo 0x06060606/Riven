@@ -3,10 +3,10 @@
 use super::highlight;
 use super::text::{bytes, chop, clean, fit, fuzzy, width};
 use super::theme::{Theme, c, mix};
-use crate::re::analysis::Str;
-use crate::re::disasm::Insn;
 use crate::re::Binary;
 use crate::re::analysis::Function;
+use crate::re::analysis::Str;
+use crate::re::disasm::Insn;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -215,12 +215,11 @@ impl Inspector {
     fn functions(&mut self, b: &Arc<Binary>) -> &[Function] {
         let (q, list, _, by_size) = &mut self.fns;
         list.get_or_insert_with(|| {
-            let mut v: Vec<(i32, Function)> = b
-                .an
-                .functions
-                .iter()
-                .filter_map(|f| if q.is_empty() { Some((0, *f)) } else { fuzzy(q, &b.label(f.addr)?).map(|s| (s, *f)) })
-                .collect();
+            let mut v: Vec<(i32, Function)> =
+                b.an.functions
+                    .iter()
+                    .filter_map(|f| if q.is_empty() { Some((0, *f)) } else { fuzzy(q, &b.label(f.addr)?).map(|s| (s, *f)) })
+                    .collect();
             if *by_size {
                 v.sort_by_key(|f| std::cmp::Reverse(f.1.end - f.1.addr));
             } else if !q.is_empty() {
@@ -469,7 +468,10 @@ impl Inspector {
                 Span::styled(format!("{:<aw$} ", format!("{:#x}", f.addr)), t.fg(t.addr)),
                 Span::styled(name, if known { t.t() } else { t.d() }),
                 Span::raw(" ".repeat(pad)),
-                Span::styled(format!("{:>8}", bytes(size).replace(" KiB", "K").replace(" MiB", "M").replace(" B", "")), heat(size as f32 / 4000.0, t)),
+                Span::styled(
+                    format!("{:>8}", bytes(size).replace(" KiB", "K").replace(" MiB", "M").replace(" B", "")),
+                    heat(size as f32 / 4000.0, t),
+                ),
                 Span::styled(format!("{:>6}", if refs > 0 { format!("×{refs}") } else { String::new() }), t.f()),
             ]);
             out.push(mark(l, i == cur.at, focus, t));
@@ -544,10 +546,8 @@ impl Inspector {
         let aw = addr_width(b);
         let per = if w >= aw + 68 { 16 } else { 8 };
         let sec = b.img.section_at(self.hex).map(|s| s.name.clone()).unwrap_or_default();
-        let mut out = vec![Line::from(vec![
-            Span::styled(clean(&sec), t.bold()),
-            Span::styled(format!("  {}", b.place(self.hex)), t.f()),
-        ])];
+        let mut out =
+            vec![Line::from(vec![Span::styled(clean(&sec), t.bold()), Span::styled(format!("  {}", b.place(self.hex)), t.f())])];
         let class = |v: u8| match v {
             0 => t.fg(t.line),
             0xff => t.fg(t.err),
@@ -593,7 +593,13 @@ impl Inspector {
         o.extend(i.facts.iter().map(|(k, v)| kv(k, v.clone())));
         o.push(kv(
             "analysis",
-            format!("{} functions, {} strings, {} xrefs in {}", b.an.functions.len(), b.an.strings.len(), b.an.to.len(), super::text::duration(b.took)),
+            format!(
+                "{} functions, {} strings, {} xrefs in {}",
+                b.an.functions.len(),
+                b.an.strings.len(),
+                b.an.to.len(),
+                super::text::duration(b.took)
+            ),
         ));
         if !i.hardening.is_empty() {
             o.push(Line::default());
@@ -616,11 +622,16 @@ impl Inspector {
         let bar = w.saturating_sub(41).clamp(6, 40);
         for s in &i.sections {
             let d = &i.data[s.off..s.off + s.fsize];
-            let mut l = vec![Span::styled(format!("{:<15}", fit(&clean(s.name.rsplit(',').next().unwrap_or(&s.name)), 14)), t.t())];
+            let mut l =
+                vec![Span::styled(format!("{:<15}", fit(&clean(s.name.rsplit(',').next().unwrap_or(&s.name)), 14)), t.t())];
             for k in 0..bar {
                 let part = &d[k * d.len() / bar..(k + 1) * d.len() / bar];
                 let part = &part[..part.len().min(4096)];
-                let e = if part.is_empty() { 0.0 } else { crate::re::image::entropy(part) / (part.len() as f32).log2().clamp(1.0, 8.0) };
+                let e = if part.is_empty() {
+                    0.0
+                } else {
+                    crate::re::image::entropy(part) / (part.len() as f32).log2().clamp(1.0, 8.0)
+                };
                 let glyph = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][((e * 8.0) as usize).min(7)];
                 l.push(Span::styled(glyph, t.fg(mix(t.line, t.ramp_at(1.0 - e), 0.3 + e * 0.7))));
             }
@@ -659,7 +670,11 @@ impl Inspector {
     fn find_lines(&mut self, b: &Arc<Binary>, w: usize, h: usize, t: &Theme, focus: bool) -> Vec<Line<'static>> {
         let n = b.notes.read().unwrap();
         if n.findings.is_empty() && n.names.is_empty() {
-            return vec![Line::default(), Line::styled("Findings and names the agent saves appear here,", t.f()), Line::styled("and stay with this file between sessions.", t.f())];
+            return vec![
+                Line::default(),
+                Line::styled("Findings and names the agent saves appear here,", t.f()),
+                Line::styled("and stay with this file between sessions.", t.f()),
+            ];
         }
         let mut rows = vec![];
         for f in &n.findings {
@@ -770,7 +785,16 @@ fn gutter(edges: &[Edge], lanes: usize, i: usize, sel: usize, t: &Theme) -> Vec<
             for cell in &mut cells[x + 1..] {
                 *cell = ('─', color);
             }
-            cells[x] = (if lo == hi { '─' } else if i == lo { '╭' } else { '╰' }, color);
+            cells[x] = (
+                if lo == hi {
+                    '─'
+                } else if i == lo {
+                    '╭'
+                } else {
+                    '╰'
+                },
+                color,
+            );
             if i == e.to {
                 cells[lanes] = ('▸', color);
             }

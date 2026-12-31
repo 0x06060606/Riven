@@ -123,7 +123,10 @@ impl Binary {
         }
         let near = self.similar(t, 6);
         if near.is_empty() {
-            bail!("nothing named `{t}`. Use an address such as 0x{:x}, or list functions with a filter.", self.img.entry.unwrap_or(self.img.base));
+            bail!(
+                "nothing named `{t}`. Use an address such as 0x{:x}, or list functions with a filter.",
+                self.img.entry.unwrap_or(self.img.base)
+            );
         }
         bail!("nothing named `{t}`. Close matches: {}", near.join(", "))
     }

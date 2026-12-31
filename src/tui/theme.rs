@@ -207,6 +207,14 @@ fn to_256((r, g, b): Rgb) -> u8 {
             _ => 232 + ((l.saturating_sub(8)) / 10).min(23) as u8,
         };
     }
-    let q = |v: u8| if v < 48 { 0 } else if v < 115 { 1 } else { (v - 35) / 40 };
+    let q = |v: u8| {
+        if v < 48 {
+            0
+        } else if v < 115 {
+            1
+        } else {
+            (v - 35) / 40
+        }
+    };
     16 + 36 * q(r) + 6 * q(g) + q(b)
 }

@@ -154,7 +154,14 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cfg: Config, state: State, tools: Arc<Tools>, shared: Shared, cmd: UnboundedSender<Cmd>, tx: UnboundedSender<Ui>) -> App {
+    pub fn new(
+        cfg: Config,
+        state: State,
+        tools: Arc<Tools>,
+        shared: Shared,
+        cmd: UnboundedSender<Cmd>,
+        tx: UnboundedSender<Ui>,
+    ) -> App {
         let theme = state.theme.as_deref().or(cfg.theme.as_deref()).and_then(by_name).unwrap_or(&THEMES[0]);
         let mut input = Editor::default();
         input.history = state.history.clone();
@@ -203,9 +210,7 @@ impl App {
 
     /// Whether typed characters are text right now, rather than shortcuts.
     pub fn takes_text(&self) -> bool {
-        self.prompt.is_some()
-            || self.picker.is_some()
-            || (self.approvals.is_empty() && (!self.side_focus || self.insp.filtering))
+        self.prompt.is_some() || self.picker.is_some() || (self.approvals.is_empty() && (!self.side_focus || self.insp.filtering))
     }
 
     fn secs(&self) -> f32 {
@@ -215,7 +220,8 @@ impl App {
     /// Whether the screen changes on its own right now.
     pub fn animating(&self) -> bool {
         let busy = self.work.is_some() || self.opening.is_some();
-        let art = self.motion && (self.talk.items.is_empty() || self.strip.as_ref().is_some_and(Strip::glowing) || !self.approvals.is_empty());
+        let art = self.motion
+            && (self.talk.items.is_empty() || self.strip.as_ref().is_some_and(Strip::glowing) || !self.approvals.is_empty());
         busy || art || self.toast.is_some()
     }
 
@@ -368,7 +374,11 @@ impl App {
                     ""
                 };
                 let url = self.cfg.provider(&id).map(|p| p.base_url).unwrap_or_default();
-                Item { label: p.map_or(id.clone(), |p| p.label.into()), detail: format!("{ready:<9} {url}"), act: Act::Provider(id) }
+                Item {
+                    label: p.map_or(id.clone(), |p| p.label.into()),
+                    detail: format!("{ready:<9} {url}"),
+                    act: Act::Provider(id),
+                }
             })
             .collect();
         items.sort_by_key(|i| match i.detail.split(' ').next() {
@@ -413,7 +423,12 @@ impl App {
                 }
                 Msg::Assistant(a) => {
                     if !a.reasoning.trim().is_empty() {
-                        self.talk.push(Block::Thought { text: a.reasoning.clone(), live: false, started: Instant::now(), took: Duration::ZERO });
+                        self.talk.push(Block::Thought {
+                            text: a.reasoning.clone(),
+                            live: false,
+                            started: Instant::now(),
+                            took: Duration::ZERO,
+                        });
                     }
                     if !a.text.trim().is_empty() {
                         self.talk.push(Block::Text { text: a.text.clone(), live: false });
@@ -455,7 +470,8 @@ impl App {
 
     fn start(&mut self, make: impl FnOnce(CancellationToken) -> Cmd) {
         let cancel = CancellationToken::new();
-        self.work = Some(Work { since: Instant::now(), cancel: cancel.clone(), what: "starting".into(), streamed: 0, first: None });
+        self.work =
+            Some(Work { since: Instant::now(), cancel: cancel.clone(), what: "starting".into(), streamed: 0, first: None });
         let _ = self.cmd.send(make(cancel));
     }
 
@@ -474,7 +490,11 @@ impl App {
         }
         // Dropping a file on a terminal types its path.
         let path = raw.trim_matches(['"', '\'']);
-        if !raw.contains('\n') && path.len() > 2 && std::path::Path::new(path).is_absolute() && std::path::Path::new(path).is_file() {
+        if !raw.contains('\n')
+            && path.len() > 2
+            && std::path::Path::new(path).is_absolute()
+            && std::path::Path::new(path).is_file()
+        {
             self.input.take();
             return self.open(path);
         }
@@ -510,7 +530,9 @@ impl App {
                 Some(p) => self.ask_key(&p),
                 None => self.pick_provider(),
             },
-            "new" | "sessions" | "compact" if self.work.is_some() => self.toast("wait for the current turn, or press Esc to stop it"),
+            "new" | "sessions" | "compact" if self.work.is_some() => {
+                self.toast("wait for the current turn, or press Esc to stop it")
+            }
             "new" => {
                 self.talk.clear();
                 let _ = self.cmd.send(Cmd::Clear);
@@ -521,7 +543,11 @@ impl App {
                     .map(|m| {
                         let target = m.target.as_ref().and_then(|t| t.file_name()).map(|t| t.to_string_lossy().into_owned());
                         Item {
-                            detail: format!("{} · {}", ago(session::now() - m.updated), target.unwrap_or_else(|| "no target".into())),
+                            detail: format!(
+                                "{} · {}",
+                                ago(session::now() - m.updated),
+                                target.unwrap_or_else(|| "no target".into())
+                            ),
                             label: if m.title.is_empty() { m.id.clone() } else { m.title.clone() },
                             act: Act::Session(m.id),
                         }
@@ -553,7 +579,9 @@ impl App {
                 let mut s = String::from("built-in: PE, ELF and Mach-O on x86, x64 and arm64");
                 for (n, st) in self.tools.mcp.status() {
                     s.push_str(&match st {
-                        Status::Ready { tools, searched } => format!("\n{n}: {tools} tools{}", if searched { ", found by search" } else { "" }),
+                        Status::Ready { tools, searched } => {
+                            format!("\n{n}: {tools} tools{}", if searched { ", found by search" } else { "" })
+                        }
                         Status::Starting => format!("\n{n}: starting"),
                         Status::Disabled => format!("\n{n}: disabled"),
                         Status::Failed(e) => format!("\n{n}: failed: {e}"),
@@ -567,7 +595,8 @@ impl App {
             "theme" => match by_name(args) {
                 Some(t) => self.set_theme(t.name),
                 None => {
-                    let items = THEMES.iter().map(|t| Item { label: t.name.into(), detail: t.about.into(), act: Act::Theme(t.name) });
+                    let items =
+                        THEMES.iter().map(|t| Item { label: t.name.into(), detail: t.about.into(), act: Act::Theme(t.name) });
                     self.picker = Some(Picker::new("Theme", items.collect()));
                 }
             },
@@ -639,7 +668,11 @@ impl App {
                 Block::Text { text, .. } => s.push_str(&format!("{text}\n\n")),
                 Block::Tool(t) => {
                     let (e, n) = title(&t.name, &t.args);
-                    s.push_str(&format!("- `{}{n}` {}\n\n", e.map(|e| e + " ").unwrap_or_default(), super::transcript::gist(&t.name, &t.args)));
+                    s.push_str(&format!(
+                        "- `{}{n}` {}\n\n",
+                        e.map(|e| e + " ").unwrap_or_default(),
+                        super::transcript::gist(&t.name, &t.args)
+                    ));
                 }
                 _ => {}
             }
@@ -690,14 +723,28 @@ impl App {
             .collect();
         if let Some(b) = self.tools.ws.current() {
             let ask = |l: &str, q: &str| Item { label: l.into(), detail: "ask Riven".into(), act: Act::Fill(q.into()) };
-            v.push(ask("Explain what this binary does", "What does this binary do? Cover its purpose, main components and anything unusual."));
-            v.push(ask("Find the interesting functions", "Which functions matter most here, and why? Rename the ones you understand."));
-            v.push(ask("Look for vulnerabilities", "Audit this binary for memory-safety and logic bugs. Separate confirmed issues from suspicions."));
-            v.push(ask("Find crypto and keys", "Find the cryptography in this binary: algorithms, where keys come from, and any hardcoded secrets."));
+            v.push(ask(
+                "Explain what this binary does",
+                "What does this binary do? Cover its purpose, main components and anything unusual.",
+            ));
+            v.push(ask(
+                "Find the interesting functions",
+                "Which functions matter most here, and why? Rename the ones you understand.",
+            ));
+            v.push(ask(
+                "Look for vulnerabilities",
+                "Audit this binary for memory-safety and logic bugs. Separate confirmed issues from suspicions.",
+            ));
+            v.push(ask(
+                "Find crypto and keys",
+                "Find the cryptography in this binary: algorithms, where keys come from, and any hardcoded secrets.",
+            ));
             // Named functions are worth finding from here too.
-            v.extend(b.an.functions.iter().filter(|f| b.is_named(f.addr)).take(5000).filter_map(|f| {
-                Some(Item { label: b.name(f.addr)?, detail: format!("{:#x}", f.addr), act: Act::Goto(f.addr) })
-            }));
+            v.extend(
+                b.an.functions.iter().filter(|f| b.is_named(f.addr)).take(5000).filter_map(|f| {
+                    Some(Item { label: b.name(f.addr)?, detail: format!("{:#x}", f.addr), act: Act::Goto(f.addr) })
+                }),
+            );
         }
         self.picker = Some(Picker::new("Commands", v));
     }
@@ -795,7 +842,11 @@ impl App {
             }
             Event::CallProgress { name, bytes } => {
                 self.talk.settle();
-                self.doing(if bytes > 400 { format!("writing {name} ({})", super::text::bytes(bytes as u64)) } else { format!("calling {name}") });
+                self.doing(if bytes > 400 {
+                    format!("writing {name} ({})", super::text::bytes(bytes as u64))
+                } else {
+                    format!("calling {name}")
+                });
             }
             Event::MessageEnd => {
                 self.talk.settle();
@@ -817,9 +868,12 @@ impl App {
                     if let Some(s) = &mut self.strip {
                         s.touch(&b, &out.touched);
                     }
-                    let renamed = self.talk.items.iter().rev().any(
-                        |i| matches!(&i.block, Block::Tool(t) if t.id == id && t.out.is_none() && t.name == "annotate"),
-                    );
+                    let renamed = self
+                        .talk
+                        .items
+                        .iter()
+                        .rev()
+                        .any(|i| matches!(&i.block, Block::Tool(t) if t.id == id && t.out.is_none() && t.name == "annotate"));
                     if renamed {
                         self.insp.refresh(&b);
                     }
@@ -907,7 +961,13 @@ impl App {
             let mut v: Vec<(i32, (String, String))> = COMMANDS
                 .iter()
                 .filter_map(|(n, a, d)| {
-                    let s = if q.is_empty() { 0 } else if n.starts_with(q) { 1000 } else { super::text::fuzzy(q, n)? };
+                    let s = if q.is_empty() {
+                        0
+                    } else if n.starts_with(q) {
+                        1000
+                    } else {
+                        super::text::fuzzy(q, n)?
+                    };
                     Some((s, (format!("/{n}{}", if a.is_empty() { "" } else { " " }), d.to_string())))
                 })
                 .collect();
@@ -942,17 +1002,16 @@ impl App {
         if let Some(q) = head[start..].strip_prefix('@')
             && let Some(b) = self.tools.ws.current()
         {
-            let mut v: Vec<(i32, (String, String))> = b
-                .an
-                .functions
-                .iter()
-                .filter_map(|f| {
-                    let n = b.label(f.addr)?;
-                    // Unnamed functions only once something is typed.
-                    let s = if q.is_empty() { b.is_named(f.addr).then_some(0)? } else { super::text::fuzzy(q, &n)? };
-                    Some((s, (format!("{}{n} ", &head[..start]), format!("{:#x}", f.addr))))
-                })
-                .collect();
+            let mut v: Vec<(i32, (String, String))> =
+                b.an.functions
+                    .iter()
+                    .filter_map(|f| {
+                        let n = b.label(f.addr)?;
+                        // Unnamed functions only once something is typed.
+                        let s = if q.is_empty() { b.is_named(f.addr).then_some(0)? } else { super::text::fuzzy(q, &n)? };
+                        Some((s, (format!("{}{n} ", &head[..start]), format!("{:#x}", f.addr))))
+                    })
+                    .collect();
             v.sort_by_key(|x| std::cmp::Reverse(x.0));
             v.truncate(50);
             return v.into_iter().map(|x| x.1).collect();
@@ -1034,8 +1093,8 @@ impl App {
         self.armed = None;
         if let Some(a) = self.approvals.front_mut() {
             if let Some(d) = a.key(k) {
-                if !deliberate && !matches!(d, crate::agent::Decision::No) {
-                    return self.toast("pause for a moment, then press the key again to allow this");
+                if !deliberate && k.code != KeyCode::Esc {
+                    return self.toast("pause for a moment, then press the key again");
                 }
                 let _ = a.reply.take().unwrap().send(d);
                 self.approvals.pop_front();
@@ -1079,7 +1138,9 @@ impl App {
             }
         }
         match k.code {
-            KeyCode::Enter if !k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL) => self.submit(),
+            KeyCode::Enter if !k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL) => {
+                self.submit()
+            }
             KeyCode::Esc => {
                 if !self.interrupt() {
                     self.talk.up = 0;
@@ -1210,7 +1271,13 @@ impl App {
         }
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let pane = if side { self.areas.side } else if self.areas.chat.contains(at) { self.areas.chat } else { self.areas.input };
+                let pane = if side {
+                    self.areas.side
+                } else if self.areas.chat.contains(at) {
+                    self.areas.chat
+                } else {
+                    self.areas.input
+                };
                 self.drag = Some((at, at, pane));
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -1397,7 +1464,10 @@ impl App {
     }
 
     fn activity(&self, buf: &mut Buffer, x: u16, y: &mut u16, w: u16, t: &Theme, secs: f32) {
-        let mut l = vec![Span::styled(format!("  {} ", super::transcript::spinner(secs)), t.fg(t.ramp_at(0.5 + 0.5 * (secs * 2.0).sin())))];
+        let mut l = vec![Span::styled(
+            format!("  {} ", super::transcript::spinner(secs)),
+            t.fg(t.ramp_at(0.5 + 0.5 * (secs * 2.0).sin())),
+        )];
         if let Some(p) = &self.opening {
             l.extend(shimmer(&format!("analysing {}", p.file_name().unwrap_or_default().to_string_lossy()), t, secs));
         } else if let Some(k) = &self.work {
@@ -1438,8 +1508,15 @@ impl App {
         }
         for (i, (a, b)) in rows.iter().enumerate().skip(top).take(h) {
             let s = &self.input.text[*a..*b];
-            let cmd = self.input.text.starts_with('/') && COMMANDS.iter().any(|x| self.input.text[1..].split(' ').next() == Some(x.0));
-            buf.set_stringn(r.x + 3, r.y + 1 + (i - top) as u16, clean(s), r.width as usize - 3, if cmd { t.fg(t.addr) } else { t.t() });
+            let cmd =
+                self.input.text.starts_with('/') && COMMANDS.iter().any(|x| self.input.text[1..].split(' ').next() == Some(x.0));
+            buf.set_stringn(
+                r.x + 3,
+                r.y + 1 + (i - top) as u16,
+                clean(s),
+                r.width as usize - 3,
+                if cmd { t.fg(t.addr) } else { t.t() },
+            );
         }
         if on {
             let at = (r.x + 3 + cur.1 as u16, r.y + 1 + (cur.0 - top) as u16);
@@ -1613,8 +1690,15 @@ impl App {
         if self.clipboard.as_deref() == Some("") {
             // Drop the margin the layout adds.
             let lines: Vec<&str> = text.trim_end().lines().collect();
-            let cut = lines.iter().skip(1).filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start_matches(' ').len()).min().unwrap_or(0);
-            let out: Vec<&str> = lines.iter().enumerate().map(|(i, l)| if i == 0 { l.trim_start() } else { l.get(cut..).unwrap_or("") }).collect();
+            let cut = lines
+                .iter()
+                .skip(1)
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.len() - l.trim_start_matches(' ').len())
+                .min()
+                .unwrap_or(0);
+            let out: Vec<&str> =
+                lines.iter().enumerate().map(|(i, l)| if i == 0 { l.trim_start() } else { l.get(cut..).unwrap_or("") }).collect();
             let out = out.join("\n");
             self.toast(format!("copied {} characters", out.chars().count()));
             self.clipboard = Some(out);

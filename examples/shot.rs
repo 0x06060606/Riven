@@ -2,7 +2,7 @@
 //! layout without a terminal:
 //!
 //!     cargo run --example shot -- out.svg [--size 150x44] [--theme rift]
-//!         [--open file] [--session id] [--keys "tab 4"] [--wait ms]
+//!         [--open file] [--session id] [--keys "tab 4 wait:500"] [--wait ms]
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
@@ -63,6 +63,11 @@ async fn main() -> anyhow::Result<()> {
             Some(r) => (KeyModifiers::CONTROL, r),
             None => (KeyModifiers::NONE, k),
         };
+        if let Some(ms) = k.strip_prefix("wait:") {
+            settle(&mut app, ms.parse()?).await;
+            term.draw(|f| app.draw(f))?;
+            continue;
+        }
         let code = match k {
             "tab" => KeyCode::Tab,
             "enter" => KeyCode::Enter,
@@ -107,7 +112,12 @@ fn svg(b: &Buffer) -> String {
             let n = (x..b.area.width).take_while(|i| b[(*i, y)].bg == bg).count() as u16;
             let col = hex(bg, &base);
             if col != base {
-                let _ = write!(o, "<rect x=\"{:.1}\" y=\"{top}\" width=\"{:.1}\" height=\"{CH}\" fill=\"{col}\"/>", x as f32 * CW, n as f32 * CW + 0.3);
+                let _ = write!(
+                    o,
+                    "<rect x=\"{:.1}\" y=\"{top}\" width=\"{:.1}\" height=\"{CH}\" fill=\"{col}\"/>",
+                    x as f32 * CW,
+                    n as f32 * CW + 0.3
+                );
             }
             x += n;
         }
@@ -134,7 +144,12 @@ fn svg(b: &Buffer) -> String {
                 _ => None,
             };
             if let Some((dx, dy, sw, sh)) = shape {
-                let _ = write!(o, "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{sw:.1}\" height=\"{sh:.1}\" fill=\"{fg}\"/>", px + dx, top + dy);
+                let _ = write!(
+                    o,
+                    "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{sw:.1}\" height=\"{sh:.1}\" fill=\"{fg}\"/>",
+                    px + dx,
+                    top + dy
+                );
                 continue;
             }
             let mut class = String::new();

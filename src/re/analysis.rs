@@ -124,8 +124,7 @@ impl Got {
         // EBX is also an ordinary register: inside the table, accept only slots
         // that hold something.
         let slot = || {
-            i.memory_size().size() == 4
-                && (img.imports.iter().any(|m| m.slot == to) || img.relative.iter().any(|r| r.0 == to))
+            i.memory_size().size() == 4 && (img.imports.iter().any(|m| m.slot == to) || img.relative.iter().any(|r| r.0 == to))
         };
         let s = img.section_at(to)?;
         (!is_metadata(&s.name) && if to >= self.lo && to < self.hi { slot() } else { i.memory_displacement32() as i32 != 0 })
@@ -219,8 +218,8 @@ fn sweep_arm64(start: u64, code: &[u8], (lo, hi): (u64, u64)) -> Sweep {
     let mut page: [Option<u64>; 32] = [None; 32];
     let mut movz: [u32; 32] = [0; 32];
     let sx = |v: u32, bits: u32| ((v << (32 - bits)) as i32 >> (32 - bits)) as i64;
-    for (i, w) in code.chunks_exact(4).enumerate() {
-        let w = u32::from_le_bytes(w.try_into().unwrap());
+    for (i, w) in code.as_chunks::<4>().0.iter().enumerate() {
+        let w = u32::from_le_bytes(*w);
         let pc = start + i as u64 * 4;
         out.count += 1;
         let (rd, rn) = ((w & 31) as usize, (w >> 5 & 31) as usize);
@@ -382,14 +381,12 @@ fn sweep(img: &Image, a: &mut Analysis) {
         i > 0 && spans[i - 1].0 != v && v < spans[i - 1].1
     };
     let plt = |v: u64| img.section_at(v).is_some_and(|s| s.name.starts_with(".plt"));
-    let slots: HashMap<u64, &str> =
-        img.imports.iter().filter(|i| i.slot != 0).map(|i| (i.slot, i.name.as_str())).collect();
+    let slots: HashMap<u64, &str> = img.imports.iter().filter(|i| i.slot != 0).map(|i| (i.slot, i.name.as_str())).collect();
 
     let mut starts = seeds;
     let mut prev = 0;
     for x in &to {
-        if x.kind == XKind::Call && x.to != prev && img.is_exec(x.to) && !inside(x.to) && img.va_to_off(x.to).is_some()
-        {
+        if x.kind == XKind::Call && x.to != prev && img.is_exec(x.to) && !inside(x.to) && img.va_to_off(x.to).is_some() {
             prev = x.to;
             starts.push(x.to);
         }
@@ -439,8 +436,7 @@ fn sweep(img: &Image, a: &mut Analysis) {
         })
         .collect();
     let func = |v: u64| a.functions.partition_point(|f| f.addr <= v);
-    let mut to: Vec<Xref> =
-        to.into_par_iter().filter(|x| x.kind != XKind::Jump || func(x.from) != func(x.to)).collect();
+    let mut to: Vec<Xref> = to.into_par_iter().filter(|x| x.kind != XKind::Jump || func(x.from) != func(x.to)).collect();
     to.shrink_to_fit();
     let mut from = to.clone();
     from.par_sort_unstable_by_key(|x| (x.from, x.to));
@@ -488,7 +484,9 @@ fn data_pointers(img: &Image, (lo, hi): (u64, u64)) -> Vec<Xref> {
     let mut out: Vec<Xref> = img
         .sections
         .par_iter()
-        .filter(|s| !s.x && !is_metadata(&s.name) && s.fsize >= step && img.format != super::image::Format::Raw && !img.big_endian)
+        .filter(|s| {
+            !s.x && !is_metadata(&s.name) && s.fsize >= step && img.format != super::image::Format::Raw && !img.big_endian
+        })
         .flat_map_iter(|s| {
             let skip = (s.va as usize).wrapping_neg() % step;
             let d = &img.data[s.off + skip.min(s.fsize)..s.off + s.fsize];
@@ -499,8 +497,11 @@ fn data_pointers(img: &Image, (lo, hi): (u64, u64)) -> Vec<Xref> {
                 } else {
                     u32::from_le_bytes(w.try_into().unwrap()) as u64
                 };
-                (v >= lo && v < hi && img.section_at(v).is_some())
-                    .then_some(Xref { to: v, from: va + (i * step) as u64, kind: XKind::Ptr })
+                (v >= lo && v < hi && img.section_at(v).is_some()).then_some(Xref {
+                    to: v,
+                    from: va + (i * step) as u64,
+                    kind: XKind::Ptr,
+                })
             })
         })
         .collect();
@@ -636,14 +637,68 @@ pub fn signals(img: &Image, a: &Analysis) -> Vec<Signal> {
 
 /// What the imports suggest the program can do.
 const CAPS: &[(&str, &[&str])] = &[
-    ("network", &["WSAStartup", "connect", "socket", "InternetOpen", "WinHttpOpen", "HttpSendRequest", "getaddrinfo", "recv", "URLDownloadToFile", "curl_easy_init", "SSL_connect"]),
-    ("process injection", &["WriteProcessMemory", "CreateRemoteThread", "VirtualAllocEx", "NtUnmapViewOfSection", "QueueUserAPC", "SetThreadContext", "ptrace", "process_vm_writev"]),
-    ("process creation", &["CreateProcess", "ShellExecute", "WinExec", "system", "execve", "execvp", "posix_spawn", "popen", "fork"]),
+    (
+        "network",
+        &[
+            "WSAStartup",
+            "connect",
+            "socket",
+            "InternetOpen",
+            "WinHttpOpen",
+            "HttpSendRequest",
+            "getaddrinfo",
+            "recv",
+            "URLDownloadToFile",
+            "curl_easy_init",
+            "SSL_connect",
+        ],
+    ),
+    (
+        "process injection",
+        &[
+            "WriteProcessMemory",
+            "CreateRemoteThread",
+            "VirtualAllocEx",
+            "NtUnmapViewOfSection",
+            "QueueUserAPC",
+            "SetThreadContext",
+            "ptrace",
+            "process_vm_writev",
+        ],
+    ),
+    (
+        "process creation",
+        &["CreateProcess", "ShellExecute", "WinExec", "system", "execve", "execvp", "posix_spawn", "popen", "fork"],
+    ),
     ("dynamic loading", &["LoadLibrary", "GetProcAddress", "dlopen", "dlsym", "LdrLoadDll", "LdrGetProcedureAddress"]),
-    ("anti-debugging", &["IsDebuggerPresent", "CheckRemoteDebuggerPresent", "NtQueryInformationProcess", "OutputDebugString", "NtSetInformationThread"]),
+    (
+        "anti-debugging",
+        &[
+            "IsDebuggerPresent",
+            "CheckRemoteDebuggerPresent",
+            "NtQueryInformationProcess",
+            "OutputDebugString",
+            "NtSetInformationThread",
+        ],
+    ),
     ("registry", &["RegOpenKey", "RegSetValue", "RegCreateKey", "RegQueryValue"]),
     ("services", &["CreateService", "OpenSCManager", "StartService", "StartServiceCtrlDispatcher"]),
-    ("cryptography", &["CryptEncrypt", "CryptDecrypt", "BCryptEncrypt", "BCryptDecrypt", "CryptAcquireContext", "BCryptOpenAlgorithmProvider", "EVP_EncryptInit", "EVP_DecryptInit", "CryptProtectData", "CryptUnprotectData", "CCCrypt"]),
+    (
+        "cryptography",
+        &[
+            "CryptEncrypt",
+            "CryptDecrypt",
+            "BCryptEncrypt",
+            "BCryptDecrypt",
+            "CryptAcquireContext",
+            "BCryptOpenAlgorithmProvider",
+            "EVP_EncryptInit",
+            "EVP_DecryptInit",
+            "CryptProtectData",
+            "CryptUnprotectData",
+            "CCCrypt",
+        ],
+    ),
     ("input capture", &["SetWindowsHookEx", "GetAsyncKeyState", "GetKeyState", "RegisterRawInputDevices"]),
     ("screen capture", &["BitBlt", "GetDC", "PrintWindow", "CGWindowListCreateImage"]),
     ("memory permissions", &["VirtualProtect", "VirtualAlloc", "mprotect", "NtProtectVirtualMemory"]),
@@ -663,9 +718,7 @@ pub fn capabilities(img: &Image) -> Vec<(&'static str, Vec<String>)> {
                         // Win32 names come in A/W/Ex flavours; C names must match exactly.
                         i.name == *n
                             || (n.starts_with(char::is_uppercase)
-                                && i.name.strip_prefix(n).is_some_and(|r| {
-                                    matches!(r, "A" | "W" | "Ex" | "ExA" | "ExW" | "_ex")
-                                }))
+                                && i.name.strip_prefix(n).is_some_and(|r| matches!(r, "A" | "W" | "Ex" | "ExA" | "ExW" | "_ex")))
                     })
                 })
                 .map(|i| i.name.clone())

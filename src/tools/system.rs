@@ -17,14 +17,27 @@ pub fn has(name: &str) -> bool {
 pub fn defs() -> Vec<ToolDef> {
     let shell = if cfg!(windows) { "PowerShell" } else { "sh" };
     vec![
-        def("run_command",
-            &format!("Run a {shell} command in the working directory. The user must approve it. Good for solver scripts and external tools. Never run the target itself unless the user asked for that."),
-            json!({"command": {"type": "string"}, "timeout": {"type": "integer", "description": "Seconds, default 60, at most 600"}}), &["command"]),
-        def("read_file", "Read a text file.",
-            json!({"path": {"type": "string"}, "offset": {"type": "integer", "description": "First line, from 0"}, "limit": {"type": "integer", "description": "Lines, default 400"}}), &["path"]),
+        def(
+            "run_command",
+            &format!(
+                "Run a {shell} command in the working directory. The user must approve it. Good for solver scripts and external tools. Never run the target itself unless the user asked for that."
+            ),
+            json!({"command": {"type": "string"}, "timeout": {"type": "integer", "description": "Seconds, default 60, at most 600"}}),
+            &["command"],
+        ),
+        def(
+            "read_file",
+            "Read a text file.",
+            json!({"path": {"type": "string"}, "offset": {"type": "integer", "description": "First line, from 0"}, "limit": {"type": "integer", "description": "Lines, default 400"}}),
+            &["path"],
+        ),
         def("list_dir", "List a directory with file sizes.", json!({"path": {"type": "string"}}), &[]),
-        def("write_file", "Create or replace a text file. The user must approve it.",
-            json!({"path": {"type": "string"}, "content": {"type": "string"}}), &["path", "content"]),
+        def(
+            "write_file",
+            "Create or replace a text file. The user must approve it.",
+            json!({"path": {"type": "string"}, "content": {"type": "string"}}),
+            &["path", "content"],
+        ),
     ]
 }
 

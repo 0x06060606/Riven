@@ -24,7 +24,17 @@ struct Out<'a> {
 }
 
 pub fn render(md: &str, w: usize, t: &Theme) -> Vec<Line<'static>> {
-    let mut o = Out { t, w: w.max(8), lines: vec![], runs: vec![], style: vec![t.t()], first: vec![], rest: vec![], lists: vec![], gap: false };
+    let mut o = Out {
+        t,
+        w: w.max(8),
+        lines: vec![],
+        runs: vec![],
+        style: vec![t.t()],
+        first: vec![],
+        rest: vec![],
+        lists: vec![],
+        gap: false,
+    };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut code: Option<(String, String)> = None;
     let mut table: Option<(Vec<Alignment>, Vec<Vec<Runs>>)> = None;
@@ -247,7 +257,8 @@ impl Out<'_> {
             return;
         }
         let cell_w = |r: &Runs| r.iter().map(|x| width(&x.0)).sum::<usize>();
-        let mut ws: Vec<usize> = (0..cols).map(|i| rows.iter().filter_map(|r| r.get(i)).map(cell_w).max().unwrap_or(1).max(1)).collect();
+        let mut ws: Vec<usize> =
+            (0..cols).map(|i| rows.iter().filter_map(|r| r.get(i)).map(cell_w).max().unwrap_or(1).max(1)).collect();
         // Take space from the widest column until the table fits.
         let room = self.w.saturating_sub(3 * (cols - 1)).max(cols * 3);
         while ws.iter().sum::<usize>() > room {
@@ -297,7 +308,10 @@ mod tests {
     use super::*;
 
     fn plain(md: &str, w: usize) -> Vec<String> {
-        render(md, w, &THEMES[0]).iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>().trim_end().to_string()).collect()
+        render(md, w, &THEMES[0])
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>().trim_end().to_string())
+            .collect()
     }
 
     #[test]
