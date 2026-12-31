@@ -6,6 +6,7 @@ use riven::goal::{Goal, Status as GoalStatus};
 use riven::llm::Client;
 use riven::mcp::{Hub, Places, Status};
 use riven::tools::{Tools, Workspace, native};
+use riven::tui::text::plain;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -201,7 +202,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Some(Command::Analyze { target }) => {
             let b = riven::re::Binary::open(&target)?;
-            print!("{}", native::overview(&b));
+            print!("{}", plain(&native::overview(&b)));
             Ok(())
         }
         Some(Command::Tool { name, args, target }) => {
@@ -214,7 +215,7 @@ async fn run(cli: Cli) -> Result<()> {
             open_all(&tools.ws, target.as_slice())?;
             let out = tools.run(&name, riven::tools::parse_args(&args)?, &CancellationToken::new()).await;
             tools.mcp.stop().await;
-            println!("{}", out.text);
+            println!("{}", plain(&out.text));
             if out.ok { Ok(()) } else { std::process::exit(1) }
         }
         Some(Command::Models { provider }) => {
@@ -222,8 +223,8 @@ async fn run(cli: Cli) -> Result<()> {
             let c = Client::new(&id, cfg.provider(&id)?, String::new())?;
             for m in c.models().await? {
                 match m.context {
-                    Some(n) => println!("{}\t{n}", m.id),
-                    None => println!("{}", m.id),
+                    Some(n) => println!("{}\t{n}", plain(&m.id)),
+                    None => println!("{}", plain(&m.id)),
                 }
             }
             Ok(())
@@ -239,6 +240,7 @@ fn open_all(ws: &Workspace, targets: &[PathBuf]) -> Result<()> {
     let start = std::env::current_dir()?;
     for t in targets {
         let t = start.join(t);
+        ws.trust(&t);
         if t.is_dir() {
             ws.add_folder(&t, true)?;
         } else {
@@ -270,7 +272,7 @@ async fn headless(
     let p = cfg.provider(&id)?;
     let model = riven::pick_model(&cfg, &state, &id, &p, m.model.as_deref()).context("no model selected; pass --model")?;
     let client = Arc::new(Client::new(&id, p, model)?);
-    let window = riven::window(&client).await;
+    let window = riven::window(&client, &state).await;
     let cwd = std::env::current_dir()?;
     let mcp = Hub::start(&cfg.mcp, Places { cwd: cwd.clone(), target: targets.first().map(|t| cwd.join(t)) });
     let tools = Arc::new(Tools { ws: Arc::new(Workspace::new(cwd)), mcp: mcp.clone() });
@@ -299,27 +301,47 @@ async fn headless(
     let job = tokio::spawn(async move { agent.turn(prompt, cancel).await });
     let mut failed = None;
     let mut out = std::io::stdout();
+    // A reply that breaks off is asked for again. On a terminal it can be shown
+    // as it arrives, but a script must get only what counts.
+    let live = out.is_terminal();
+    let mut reply = String::new();
     while let Some(e) = rx.recv().await {
         match e {
             Event::Text(t) => {
-                out.write_all(t.as_bytes())?;
+                reply.push_str(&plain(&t));
+                if live {
+                    out.write_all(std::mem::take(&mut reply).as_bytes())?;
+                    out.flush()?;
+                }
+            }
+            Event::MessageEnd => {
+                writeln!(out, "{}", std::mem::take(&mut reply))?;
                 out.flush()?;
             }
-            Event::MessageEnd => writeln!(out)?,
-            Event::ToolStart { name, args, .. } => eprintln!("→ {name} {args}"),
-            Event::ToolEnd { out, took, .. } if !out.ok => eprintln!("  failed after {} ms: {}", took.as_millis(), out.text),
-            Event::Approve { name, what, reply, .. } => {
-                let what = what.lines().next().unwrap_or_default();
-                let hint = if name.ends_with("_file") { "--allow-edits" } else { "--unrestricted" };
-                eprintln!("  refused {name} ({what}): pass {hint} to allow it");
+            Event::Discard if live => writeln!(out)?,
+            Event::Discard => reply.clear(),
+            Event::ToolStart { name, args, .. } => eprintln!("→ {}", plain(&format!("{name} {args}"))),
+            Event::ToolEnd { out, took, .. } if !out.ok => {
+                eprintln!("  failed after {} ms: {}", took.as_millis(), plain(&out.text))
+            }
+            Event::Approve { name, what, scope, reply } => {
+                let what = plain(what.lines().next().unwrap_or_default());
+                let hint = match name.as_str() {
+                    _ if scope.starts_with("read in ") => "open its folder with -t",
+                    "write_file" | "edit_file" => "pass --allow-edits",
+                    _ => "pass --unrestricted",
+                };
+                eprintln!("  refused {} ({what}): {hint} to allow it", plain(&name));
                 let _ = reply.send(Decision::No);
             }
-            Event::Notice(n) => eprintln!("· {n}"),
+            Event::Notice(n) => eprintln!("· {}", plain(&n)),
             Event::Goal(g) => {
                 let (done, all) = g.progress();
-                eprintln!("◎ goal {:?}: {done} of {all} items, {} steps. {}", g.status, g.steps, g.note);
+                eprintln!("◎ goal {:?}: {done} of {all} items, {} steps. {}", g.status, g.steps, plain(&g.note));
             }
             Event::TurnEnd { error, .. } => {
+                // What there is of a reply that never became whole.
+                out.write_all(reply.as_bytes())?;
                 failed = error;
                 break;
             }
@@ -329,7 +351,7 @@ async fn headless(
     let _ = job.await;
     mcp.stop().await;
     match failed {
-        Some(e) => bail!("{e}"),
+        Some(e) => bail!("{}", plain(&e)),
         None => Ok(!goal || shared.goal.lock().unwrap().as_ref().is_some_and(|g| g.status == GoalStatus::Done)),
     }
 }
@@ -439,7 +461,7 @@ async fn doctor(cfg: Config) -> Result<()> {
         match r {
             Ok(Ok(m)) => println!("{mark} {id:<12} ok, {} models", m.len()),
             Ok(Err(e)) if mine || chosen.as_deref() == Some(&id) || !e.to_string().contains("nothing is listening") => {
-                println!("{mark} {id:<12} {e}")
+                println!("{mark} {id:<12} {}", plain(&e.to_string()))
             }
             Err(_) => println!("{mark} {id:<12} no answer in 8 seconds"),
             _ => {} // a local server that simply is not running
@@ -458,7 +480,7 @@ async fn doctor(cfg: Config) -> Result<()> {
             Status::Ready { tools, searched } => {
                 format!("ok, {tools} tools{}", if searched { " (through mcp_search)" } else { "" })
             }
-            Status::Failed(e) => format!("failed: {e}"),
+            Status::Failed(e) => format!("failed: {}", plain(&e)),
             Status::Disabled => "disabled".into(),
             Status::Starting => "still starting".into(),
         };

@@ -109,6 +109,7 @@ pub const PRESETS: &[Preset] = &[
     Preset { id: "lmstudio", label: "LM Studio", url: "http://localhost:1234/v1", env: &[] },
     Preset { id: "llamacpp", label: "llama.cpp", url: "http://localhost:8080/v1", env: &[] },
     Preset { id: "vllm", label: "vLLM", url: "http://localhost:8000/v1", env: &[] },
+    Preset { id: "easycli", label: "EasyCLIProxyAPI", url: "http://127.0.0.1:8317/v1", env: &["EASYCLI_API_KEY"] },
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,9 +223,15 @@ pub struct State {
     pub model: Option<String>,
     pub theme: Option<String>,
     pub history: Vec<String>,
+    /// Context windows set with /context, by `provider model`.
+    pub contexts: BTreeMap<String, usize>,
 }
 
 impl State {
+    pub fn context(&self, provider: &str, model: &str) -> Option<usize> {
+        self.contexts.get(&format!("{provider} {model}")).copied()
+    }
+
     pub fn load() -> State {
         std::fs::read(data_dir().join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }

@@ -61,6 +61,10 @@ impl Binary {
         for s in img.symbols.iter().filter(|s| s.is_func) {
             by_name.insert(s.name.clone(), s.addr);
         }
+        // Also where symbols call it something else, such as `_start`.
+        if let Some(e) = img.entry {
+            by_name.entry("entry".into()).or_insert(e);
+        }
         let mut overloads: HashMap<String, Vec<u64>> = HashMap::new();
         let funcs = img.symbols.iter().filter(|s| s.is_func).map(|s| (&s.name, s.addr));
         for (n, a) in funcs.chain(img.exports.iter().map(|e| (&e.0, e.1))) {

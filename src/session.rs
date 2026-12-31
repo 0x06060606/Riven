@@ -17,6 +17,9 @@ pub struct Meta {
     /// Folders and single files that made up the workspace.
     #[serde(default)]
     pub open: Vec<PathBuf>,
+    /// The part of it the analyst opened, which the agent may read freely.
+    #[serde(default)]
+    pub trusted: Vec<PathBuf>,
     #[serde(default)]
     pub project: Option<PathBuf>,
     /// Whether `project` was chosen, rather than just where Riven was started.

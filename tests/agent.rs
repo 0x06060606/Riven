@@ -29,6 +29,8 @@ enum Step {
     /// Events, then keep the connection open.
     Hang(Vec<Value>),
     Http(u16, Value),
+    /// Events, then the connection is lost.
+    Drop(Vec<Value>),
 }
 
 struct Mock {
@@ -64,6 +66,12 @@ async fn mock(steps: Vec<Step>) -> Mock {
             match s {
                 Step::Http(st, v) => {
                     c.write_all(format!("{}{v}", head(st, "application/json")).as_bytes()).await.unwrap();
+                }
+                Step::Drop(ev) => {
+                    let mut o = head(200, "text/event-stream").replace("retry-after", "content-length: 99999\r\nretry-after");
+                    ev.iter().for_each(|e| o.push_str(&format!("data: {e}\n\n")));
+                    c.write_all(o.as_bytes()).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 Step::Sse(ev) | Step::Hang(ev) if ev.is_empty() => drop(ev),
                 Step::Sse(ev) => {
@@ -203,6 +211,34 @@ async fn retries_then_succeeds() {
 }
 
 #[tokio::test]
+async fn a_reply_that_breaks_off_is_asked_for_again() {
+    let half = || Step::Drop(vec![json!({"choices": [{"delta": {"content": "half"}}]})]);
+    let m = mock(vec![half(), text("whole"), text("next")]).await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.set_goal("a long job");
+    r.shared.goal.lock().unwrap().as_mut().unwrap().status = riven::goal::Status::Paused;
+    let ev = r.turn("go", || Decision::No).await;
+    assert_eq!(error(&ev), None);
+    let at = ev.iter().position(|e| matches!(e, Event::Discard)).expect("the half reply is taken back");
+    assert_eq!((said(&ev[..at]).as_str(), said(&ev[at..]).as_str()), ("half", "whole"));
+    r.turn("on", || Decision::No).await;
+    assert!(!m.seen.lock().unwrap()[2].to_string().contains("half"), "it must not stay in the history");
+}
+
+#[tokio::test]
+async fn a_goal_outlasts_a_provider_that_is_down() {
+    let down = || Step::Http(503, json!({"error": {"message": "down"}}));
+    // One more failure than the client itself puts up with.
+    let mut steps: Vec<Step> = (0..5).map(|_| down()).collect();
+    steps.extend([calls(&[goal("blocked", "need input", json!([]))]), text("ok")]);
+    let m = mock(steps).await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.set_goal("a long job");
+    let ev = r.turn("go", || Decision::No).await;
+    assert_eq!((error(&ev), r.status()), (None, riven::goal::Status::Blocked));
+}
+
+#[tokio::test]
 async fn fatal_errors_are_explained_once() {
     let m = mock(vec![Step::Http(401, json!({"error": {"message": "bad key"}}))]).await;
     let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
@@ -244,6 +280,90 @@ async fn nothing_runs_without_approval() {
     r.turn("4", || panic!("must remember")).await;
     assert!(f.exists());
     std::fs::remove_file(&f).unwrap();
+}
+
+#[tokio::test]
+async fn private_files_are_not_read_without_asking() {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("id_rsa");
+    std::fs::write(&f, "PRIVATE-KEY-7711 ".repeat(10)).unwrap();
+    let read = || calls(&[("read_file", json!({"path": f})), ("open_target", json!({"path": f}))]);
+    let m = mock(vec![read(), text("a"), read(), text("b"), read(), text("c")]).await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.turn("1", || Decision::No).await;
+    assert!(!m.seen.lock().unwrap()[1].to_string().contains("PRIVATE-KEY"));
+    assert!(r.tools.ws.entries().is_empty());
+    // Read-only mode is about changes, so it still asks.
+    *r.shared.approval.write().unwrap() = Approval::Readonly;
+    r.turn("2", || Decision::Always).await;
+    assert!(m.seen.lock().unwrap()[3].to_string().contains("PRIVATE-KEY"));
+    r.turn("3", || panic!("must remember the folder")).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn network_paths_need_approval_before_they_are_touched() {
+    use riven::tools::Risk;
+    let m = mock(vec![]).await;
+    let r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    let p = r"\\host.invalid\share\x.dll";
+    for (name, args) in [
+        ("read_file", json!({"path": p})),
+        ("list_dir", json!({"path": p})),
+        ("open_target", json!({"path": p})),
+        ("find_binaries", json!({"pattern": p})),
+        ("add_to_workspace", json!({"paths": ["a.dll", p]})),
+        ("write_file", json!({"path": p, "content": "x"})),
+        ("edit_file", json!({"path": p, "old": "x", "new": "y"})),
+    ] {
+        match r.tools.risk(name, &args) {
+            Risk::Read { what, .. } | Risk::Act { what, edit: false, .. } => assert!(what.contains(p), "{name}: {what}"),
+            x => panic!("{name}: {x:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn switching_models_takes_effect_during_a_turn() {
+    let m = mock(vec![calls(&[("run_command", json!({"command": "echo x"}))]), text("ok")]).await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.cmd.send(Cmd::Submit("go".into(), CancellationToken::new())).ok().unwrap();
+    let mut window = 0;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(20), r.ev.recv()).await.expect("stuck").unwrap() {
+            Event::Approve { reply, .. } => {
+                let p = Provider { base_url: m.url.clone(), ..Default::default() };
+                let c = Client::new("mock", p, "other".into()).unwrap();
+                *r.shared.choice.lock().unwrap() = Some((Arc::new(c), 1_000_000));
+                drop(reply.send(Decision::No));
+            }
+            Event::Usage { window: w, .. } => window = w,
+            Event::TurnEnd { error, .. } => break assert_eq!(error, None),
+            _ => {}
+        }
+    }
+    let seen = m.seen.lock().unwrap();
+    assert_eq!((seen[0]["model"].as_str(), seen[1]["model"].as_str()), (Some("m"), Some("other")));
+    assert_eq!(window, 1_000_000);
+}
+
+#[tokio::test]
+async fn a_lower_limit_is_learned_from_the_provider() {
+    let m = mock(vec![
+        text("one"),
+        text("two"),
+        Step::Http(400, json!({"error": {"message": "prompt is too long: 213462 tokens > 200000 maximum"}})),
+        text("SUMMARY"),
+        text("three"),
+    ])
+    .await;
+    let mut r = rig(&m, 1_000_000, BTreeMap::new(), Api::Chat).await;
+    r.turn("a", || Decision::No).await;
+    r.turn("b", || Decision::No).await;
+    let ev = r.turn("c", || Decision::No).await;
+    assert_eq!((error(&ev), said(&ev).as_str()), (None, "three"));
+    let last = ev.iter().rev().find_map(|e| if let Event::Usage { window, .. } = e { Some(*window) } else { None });
+    assert_eq!(last, Some(200_000));
 }
 
 #[tokio::test]
@@ -331,8 +451,19 @@ async fn large_mcp_catalogues_go_through_search() {
     .await;
     let cfg = BTreeMap::from([("big".to_string(), McpServer { url: Some(srv.url.clone()), ..Default::default() })]);
     let mut r = rig(&m, 100_000, cfg, Api::Chat).await;
-    let ev = r.turn("x", || Decision::No).await;
-    assert_eq!(error(&ev), None);
+    r.cmd.send(Cmd::Submit("x".into(), CancellationToken::new())).ok().unwrap();
+    let mut asked = vec![];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(20), r.ev.recv()).await.expect("stuck").unwrap() {
+            Event::Approve { name, reply, .. } => {
+                asked.push(name);
+                drop(reply.send(Decision::No));
+            }
+            Event::TurnEnd { error, .. } => break assert_eq!(error, None),
+            _ => {}
+        }
+    }
+    assert_eq!(asked, ["big__tool_8"], "the card must name the tool, not mcp_call");
     let seen = m.seen.lock().unwrap();
     let names: Vec<&str> = seen[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
     assert!(names.contains(&"mcp_search") && !names.iter().any(|n| n.starts_with("big__")));
@@ -341,6 +472,57 @@ async fn large_mcp_catalogues_go_through_search() {
     assert_eq!(res(2), "pseudocode");
     assert!(res(3).contains("declined"), "tools not marked read-only need approval");
     assert_eq!(srv.seen.lock().unwrap()[3]["params"]["name"], "tool_7");
+}
+
+/// Not a test of its own: the next one runs it as an engine. It exits the first
+/// time its tool is called, and works once it has been started again.
+#[test]
+fn engine_that_crashes() {
+    let Some(marker) = std::env::var_os("RIVEN_TEST_ENGINE") else { return };
+    println!();
+    for l in std::io::stdin().lines() {
+        let m: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        let r = match m["method"].as_str().unwrap() {
+            "initialize" => json!({"capabilities": {"tools": {}}}),
+            "tools/list" => json!({"tools": [{"name": "t", "inputSchema": {"type": "object"}}]}),
+            "tools/call" if !std::path::Path::new(&marker).exists() => {
+                std::fs::write(&marker, "").unwrap();
+                eprintln!("engine-last-words");
+                std::process::exit(1);
+            }
+            "tools/call" => json!({"content": [{"type": "text", "text": "back"}]}),
+            _ => continue,
+        };
+        println!("{}", json!({"jsonrpc": "2.0", "id": m["id"], "result": r}));
+    }
+}
+
+#[tokio::test]
+async fn a_crashed_engine_is_noticed_and_started_again() {
+    use riven::mcp::Status;
+    let d = tempfile::tempdir().unwrap();
+    let srv = McpServer {
+        command: std::env::current_exe().unwrap().display().to_string(),
+        args: ["--exact", "engine_that_crashes", "--nocapture"].map(String::from).to_vec(),
+        env: BTreeMap::from([("RIVEN_TEST_ENGINE".into(), d.path().join("crashed").display().to_string())]),
+        ..Default::default()
+    };
+    let hub = Hub::start(&BTreeMap::from([("e".to_string(), srv)]), Places { cwd: d.path().into(), target: None });
+    hub.settle(Duration::from_secs(20)).await;
+    let status = || hub.status().remove(0).1;
+    assert!(matches!(status(), Status::Ready { tools: 1, .. }), "{:?}", status());
+    let (mut watch, never) = (hub.watch(), CancellationToken::new());
+    // The call that was running fails: repeating it could do something twice.
+    assert!(hub.run("e__t", json!({}), &never).await.is_err());
+    let down = async {
+        while !matches!(status(), Status::Failed(_)) {
+            watch.changed().await.unwrap()
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), down).await.expect("the crash was not noticed");
+    assert!(hub.has("e__t") && hub.defs().iter().any(|t| t.name == "e__t"), "still offered, so that a call can start it");
+    assert_eq!(hub.run("e__t", json!({}), &never).await.unwrap().text, "back");
+    assert!(matches!(status(), Status::Ready { .. }));
 }
 
 #[tokio::test]

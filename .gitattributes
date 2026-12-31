@@ -1,2 +1,9 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Sample executables for the engine tests
+tests/samples/*.so binary
+tests/samples/*.dylib binary
+tests/samples/*.dll binary
+tests/samples/*.o binary
+*.sh text eol=lf

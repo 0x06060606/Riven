@@ -37,7 +37,37 @@ pub async fn run(cwd: &Path, name: &str, args: &Value, cancel: &CancellationToke
     }
 }
 
-const KEEP: usize = 200_000;
+/// How much of each output stream is kept, from the start and from the end.
+/// Builds and tests say at the end what went wrong.
+const HEAD: usize = 100_000;
+const TAIL: usize = 100_000;
+
+#[derive(Default)]
+struct Kept {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    total: usize,
+}
+
+impl Kept {
+    fn push(&mut self, d: &[u8]) {
+        self.total += d.len();
+        let (a, b) = d.split_at(d.len().min(HEAD - self.head.len()));
+        self.head.extend_from_slice(a);
+        self.tail.extend(b);
+        self.tail.drain(..self.tail.len().saturating_sub(TAIL));
+    }
+
+    fn text(mut self) -> String {
+        let gone = self.total - self.head.len() - self.tail.len();
+        if gone == 0 {
+            self.head.extend(self.tail);
+            return String::from_utf8_lossy(&self.head).into_owned();
+        }
+        let (head, tail) = (String::from_utf8_lossy(&self.head), Vec::from(self.tail));
+        format!("{head}\n… {gone} bytes omitted …\n{}", String::from_utf8_lossy(&tail))
+    }
+}
 
 async fn command(cwd: &Path, cmd: &str, limit: Duration, cancel: &CancellationToken) -> Result<Output> {
     let mut c = if cfg!(windows) {
@@ -62,7 +92,7 @@ async fn command(cwd: &Path, cmd: &str, limit: Duration, cancel: &CancellationTo
     let mut child = c.spawn().context("cannot start the shell")?;
     let pid = child.id();
     let (mut so, mut se) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (mut out, mut err) = (Kept::default(), Kept::default());
     let read = async {
         tokio::join!(drain(&mut so, &mut out), drain(&mut se, &mut err));
         child.wait().await
@@ -81,23 +111,22 @@ async fn command(cwd: &Path, cmd: &str, limit: Duration, cancel: &CancellationTo
             (false, why)
         }
     };
-    let mut text = String::from_utf8_lossy(&out).into_owned();
-    if !err.is_empty() {
+    let mut text = out.text();
+    if err.total > 0 {
         text.push_str("\n[stderr]\n");
-        text.push_str(&String::from_utf8_lossy(&err));
+        text.push_str(&err.text());
     }
     Ok(Output { ok, ..Output::text(format!("{}\n[{status}]", text.trim_end())) })
 }
 
-/// Read to the end so the child never blocks, but keep only the first part.
-async fn drain(r: &mut (impl AsyncReadExt + Unpin), out: &mut Vec<u8>) {
+/// Read to the end so the child never blocks.
+async fn drain(r: &mut (impl AsyncReadExt + Unpin), out: &mut Kept) {
     let mut buf = [0u8; 8192];
     while let Ok(n) = r.read(&mut buf).await {
         if n == 0 {
             break;
         }
-        let room = KEEP.saturating_sub(out.len());
-        out.extend_from_slice(&buf[..n.min(room)]);
+        out.push(&buf[..n]);
     }
 }
 
@@ -114,6 +143,29 @@ async fn kill_tree(pid: Option<u32>) {
         k
     };
     let _ = k.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    #[test]
+    fn both_ends_of_long_output_survive() {
+        let mut k = Kept::default();
+        k.push(b"first ");
+        for _ in 0..50 {
+            k.push(&[b'x'; 8192]);
+        }
+        k.push(b" last");
+        assert!(k.head.len() <= HEAD && k.tail.len() <= TAIL);
+        let t = k.text();
+        assert!(t.starts_with("first x") && t.ends_with("x last") && t.contains("bytes omitted"));
+        // Nothing is said, and nothing cut, when it all fits.
+        let mut k = Kept::default();
+        let d = "é".repeat(HEAD * 3 / 4);
+        d.as_bytes().chunks(7).for_each(|c| k.push(c));
+        assert_eq!(k.text(), d);
+    }
 }
 
 #[cfg(all(test, windows))]

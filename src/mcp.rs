@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -52,12 +52,19 @@ struct Server {
     status: RwLock<Status>,
     tools: RwLock<Arc<Vec<Tool>>>,
     conn: RwLock<Option<Arc<Conn>>>,
+    /// Held while the server is being started again.
+    starting: tokio::sync::Mutex<()>,
+    places: Places,
+    changed: watch::Sender<u64>,
 }
 
 pub struct Hub {
     servers: Vec<Arc<Server>>,
     changed: watch::Sender<u64>,
 }
+
+/// The first `npx` run downloads.
+const START: Duration = Duration::from_secs(90);
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 
@@ -66,6 +73,8 @@ enum Conn {
         stdin: Arc<tokio::sync::Mutex<Option<tokio::process::ChildStdin>>>,
         pending: Pending,
         next: AtomicU64,
+        /// Cleared when the process closes its output.
+        alive: Arc<AtomicBool>,
     },
     Http {
         http: reqwest::Client,
@@ -73,6 +82,8 @@ enum Conn {
         headers: BTreeMap<String, String>,
         session: Mutex<Option<String>>,
         next: AtomicU64,
+        /// Cleared when the server no longer knows the session.
+        alive: AtomicBool,
     },
 }
 
@@ -110,6 +121,7 @@ impl Places {
 impl Hub {
     /// Start every enabled server in the background.
     pub fn start(cfg: &BTreeMap<String, McpServer>, places: Places) -> Arc<Hub> {
+        let changed = watch::Sender::new(0);
         let servers: Vec<_> = cfg
             .iter()
             .map(|(name, c)| {
@@ -119,25 +131,30 @@ impl Hub {
                     status: RwLock::new(if c.disabled { Status::Disabled } else { Status::Starting }),
                     tools: RwLock::default(),
                     conn: RwLock::default(),
+                    starting: Default::default(),
+                    places: places.clone(),
+                    changed: changed.clone(),
                 })
             })
             .collect();
-        let hub = Arc::new(Hub { servers, changed: watch::Sender::new(0) });
-        for s in hub.servers.iter().filter(|s| !s.cfg.disabled).cloned() {
-            let (places, changed) = (places.clone(), hub.changed.clone());
-            tokio::spawn(async move {
-                let limit = Duration::from_secs(90); // the first `npx` run downloads
-                let r = tokio::time::timeout(limit, s.connect(&places, changed.clone())).await;
-                let st = match r {
-                    Ok(Ok(st)) => st,
-                    Ok(Err(e)) => Status::Failed(format!("{e:#}")),
-                    Err(_) => Status::Failed("did not start within 90 seconds".into()),
-                };
-                *s.status.write().unwrap() = st;
-                changed.send_modify(|n| *n += 1);
-            });
+        let hub = Arc::new(Hub { servers, changed });
+        for s in hub.servers.iter().filter(|s| !s.cfg.disabled) {
+            let s = s.clone();
+            tokio::spawn(async move { s.start().await });
         }
         hub
+    }
+
+    /// Start every engine that is not running again. Returns their names.
+    pub fn restart(&self) -> Vec<String> {
+        let down = self.servers.iter().filter(|s| matches!(*s.status.read().unwrap(), Status::Failed(_)));
+        down.cloned()
+            .map(|s| {
+                let name = s.name.clone();
+                tokio::spawn(async move { s.revive().await.map(drop) });
+                name
+            })
+            .collect()
     }
 
     pub fn status(&self) -> Vec<(String, Status)> {
@@ -173,8 +190,9 @@ impl Hub {
     fn split(&self) -> (Vec<Tool>, Vec<Tool>) {
         let (mut direct, mut searched) = (vec![], vec![]);
         for s in &self.servers {
-            let hidden = matches!(*s.status.read().unwrap(), Status::Ready { searched: true, .. });
-            if hidden { &mut searched } else { &mut direct }.extend(s.tools.read().unwrap().iter().cloned());
+            // Also while it is down: a call starts it again.
+            if s.searched(s.tools.read().unwrap().len()) { &mut searched } else { &mut direct }
+                .extend(s.tools.read().unwrap().iter().cloned());
         }
         (direct, searched)
     }
@@ -272,7 +290,17 @@ impl Hub {
 
     async fn call(&self, name: &str, args: Value, cancel: &CancellationToken) -> Result<Output> {
         let (s, t) = self.find(name).ok_or_else(|| anyhow!("there is no tool named `{name}`; use mcp_search"))?;
-        let conn = s.conn.read().unwrap().clone().ok_or_else(|| anyhow!("{} is not running", s.name))?;
+        let conn = match s.live() {
+            Some(c) => c,
+            None => {
+                // On its own, so that cancelling the call does not stop it halfway.
+                let s = s.clone();
+                tokio::select! {
+                    c = tokio::spawn(async move { s.revive().await }) => c??,
+                    _ = cancel.cancelled() => bail!("cancelled"),
+                }
+            }
+        };
         let limit = Duration::from_secs(s.cfg.timeout.unwrap_or(300));
         let v = conn.request("tools/call", json!({"name": t.raw, "arguments": args}), limit, cancel).await?;
         let mut text = String::new();
@@ -305,7 +333,68 @@ fn public_name(server: &str, tool: &str) -> String {
 }
 
 impl Server {
-    async fn connect(&self, places: &Places, changed: watch::Sender<u64>) -> Result<Status> {
+    fn searched(&self, tools: usize) -> bool {
+        match self.cfg.expose {
+            Expose::Auto => tools > DIRECT_LIMIT,
+            Expose::All => false,
+            Expose::Search => true,
+        }
+    }
+
+    fn live(&self) -> Option<Arc<Conn>> {
+        self.conn.read().unwrap().clone().filter(|c| c.alive())
+    }
+
+    fn set(&self, st: Status) {
+        *self.status.write().unwrap() = st;
+        self.changed.send_modify(|n| *n += 1);
+    }
+
+    async fn start(self: &Arc<Self>) {
+        let _one = self.starting.lock().await;
+        self.launch().await;
+    }
+
+    /// The connection, after starting a server that has stopped.
+    async fn revive(self: &Arc<Self>) -> Result<Arc<Conn>> {
+        let _one = self.starting.lock().await;
+        // Another call may have done it in the meantime.
+        if let Some(c) = self.live() {
+            return Ok(c);
+        }
+        self.set(Status::Starting);
+        self.launch().await;
+        self.live().ok_or_else(|| match &*self.status.read().unwrap() {
+            Status::Failed(e) => anyhow!("{} is not running and could not be started again: {e}", self.name),
+            _ => anyhow!("{} is not running", self.name),
+        })
+    }
+
+    async fn launch(self: &Arc<Self>) {
+        let st = match tokio::time::timeout(START, self.connect()).await {
+            Ok(Ok(st)) => st,
+            Ok(Err(e)) => Status::Failed(format!("{e:#}")),
+            Err(_) => Status::Failed(format!("did not start within {} seconds", START.as_secs())),
+        };
+        let ready = matches!(st, Status::Ready { .. });
+        self.set(st);
+        // It may have exited before it counted as ready, which `stopped` ignores.
+        if ready && self.live().is_none() {
+            self.stopped("");
+        }
+    }
+
+    /// The process ended by itself.
+    fn stopped(&self, why: &str) {
+        let was = matches!(*self.status.read().unwrap(), Status::Ready { .. });
+        if was {
+            let why = if why.is_empty() { String::new() } else { format!(" ({why})") };
+            self.set(Status::Failed(format!("stopped{why}; the next call starts it again")));
+        }
+    }
+
+    async fn connect(self: &Arc<Self>) -> Result<Status> {
+        let places = &self.places;
         let errors: Arc<Mutex<VecDeque<String>>> = Arc::default();
         let conn = Arc::new(match &self.cfg.url {
             Some(u) => Conn::Http {
@@ -314,6 +403,7 @@ impl Server {
                 headers: self.cfg.headers.iter().map(|(k, v)| (k.clone(), places.fill(v))).collect(),
                 session: Mutex::new(None),
                 next: AtomicU64::new(1),
+                alive: AtomicBool::new(true),
             },
             None => self.spawn(places, errors.clone())?,
         });
@@ -362,21 +452,13 @@ impl Server {
                 }
             }
         }
-        let st = Status::Ready {
-            tools: tools.len(),
-            searched: match self.cfg.expose {
-                Expose::Auto => tools.len() > DIRECT_LIMIT,
-                Expose::All => false,
-                Expose::Search => true,
-            },
-        };
+        let st = Status::Ready { tools: tools.len(), searched: self.searched(tools.len()) };
         *self.tools.write().unwrap() = Arc::new(tools);
         *self.conn.write().unwrap() = Some(conn);
-        let _ = changed;
         Ok(st)
     }
 
-    fn spawn(&self, places: &Places, errors: Arc<Mutex<VecDeque<String>>>) -> Result<Conn> {
+    fn spawn(self: &Arc<Self>, places: &Places, errors: Arc<Mutex<VecDeque<String>>>) -> Result<Conn> {
         if self.cfg.command.is_empty() {
             bail!("needs a `command` or a `url`");
         }
@@ -398,6 +480,8 @@ impl Server {
         let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take()));
         let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         let pending: Pending = Arc::default();
+        let alive = Arc::new(AtomicBool::new(true));
+        let last_words = errors.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(l)) = lines.next_line().await {
@@ -408,7 +492,7 @@ impl Server {
                 e.push_back(l.chars().take(300).collect());
             }
         });
-        let (p, w) = (pending.clone(), stdin.clone());
+        let (p, w, up, me) = (pending.clone(), stdin.clone(), alive.clone(), Arc::downgrade(self));
         tokio::spawn(async move {
             let mut r = BufReader::new(stdout);
             let mut line = Vec::new();
@@ -428,12 +512,17 @@ impl Server {
                     let _ = tx.send(unwrap_result(v));
                 }
             }
+            up.store(false, Ordering::SeqCst);
             // Dropping the senders fails every call still waiting.
             p.lock().unwrap().clear();
             w.lock().await.take();
+            if let Some(s) = me.upgrade() {
+                let why = last_words.lock().unwrap().back().cloned().unwrap_or_default();
+                s.stopped(&why);
+            }
             let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
         });
-        Ok(Conn::Stdio { stdin, pending, next: AtomicU64::new(1) })
+        Ok(Conn::Stdio { stdin, pending, next: AtomicU64::new(1), alive })
     }
 }
 
@@ -461,6 +550,13 @@ async fn write_line(w: &tokio::sync::Mutex<Option<tokio::process::ChildStdin>>, 
 }
 
 impl Conn {
+    fn alive(&self) -> bool {
+        match self {
+            Conn::Stdio { alive, .. } => alive.load(Ordering::SeqCst),
+            Conn::Http { alive, .. } => alive.load(Ordering::SeqCst),
+        }
+    }
+
     async fn notify(&self, method: &str, params: Value) -> Result<()> {
         let m = json!({"jsonrpc": "2.0", "method": method, "params": params});
         match self {
@@ -501,7 +597,7 @@ impl Conn {
     }
 
     async fn post(&self, m: &Value, want: Option<u64>) -> Result<Value> {
-        let Conn::Http { http, url, headers, session, .. } = self else { unreachable!() };
+        let Conn::Http { http, url, headers, session, alive, .. } = self else { unreachable!() };
         let mut r = http
             .post(url)
             .header("accept", "application/json, text/event-stream")
@@ -519,6 +615,10 @@ impl Conn {
         }
         if !resp.status().is_success() {
             let (st, body) = (resp.status(), resp.text().await.unwrap_or_default());
+            if st.as_u16() == 404 && session.lock().unwrap().is_some() {
+                alive.store(false, Ordering::SeqCst);
+                bail!("the server ended the session; call again to start a new one");
+            }
             bail!("HTTP {st}: {}", body.chars().take(300).collect::<String>());
         }
         let Some(id) = want else { return Ok(Value::Null) };

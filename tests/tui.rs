@@ -160,8 +160,16 @@ fn a_whole_session() {
     // The inspector followed the agent to the function it read.
     t.wait("callers");
     // Browse: functions, filter, open.
-    t.keys("\t3/entry\r\r");
-    t.wait("entry  ");
+    // What the start of this program is called depends on the symbols it has.
+    let start = if cfg!(windows) {
+        "entry"
+    } else if cfg!(target_os = "macos") {
+        "main"
+    } else {
+        "_start"
+    };
+    t.keys(&format!("\t3/{start}\r\r"));
+    t.wait(&format!("{start}  "));
     t.keys("\t");
     // Resizing must not lose anything.
     t.master.resize(PtySize { rows: 30, cols: 90, pixel_width: 0, pixel_height: 0 }).unwrap();

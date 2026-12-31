@@ -105,13 +105,19 @@ pub struct Reply {
 pub enum LlmError {
     /// The conversation no longer fits; the caller should compact it.
     ContextOverflow(String),
+    /// The connection or the provider failed in a way that may pass. `partial`
+    /// says that part of the reply was already shown.
+    Interrupted {
+        why: String,
+        partial: bool,
+    },
     Other(String),
 }
 
 impl std::fmt::Display for LlmError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            LlmError::ContextOverflow(s) | LlmError::Other(s) => f.write_str(s),
+            LlmError::ContextOverflow(s) | LlmError::Interrupted { why: s, .. } | LlmError::Other(s) => f.write_str(s),
         }
     }
 }
@@ -232,7 +238,7 @@ impl Client {
     }
 
     /// Run one request. Retries transient failures, but only until the first
-    /// piece of output, so nothing is ever shown twice.
+    /// piece of output. After that the caller has to take back what was shown.
     pub async fn stream(
         &self,
         req: &Request<'_>,
@@ -254,7 +260,9 @@ impl Client {
                     return Ok(r);
                 }
                 Err(Fail::Fatal(e)) => return Err(e),
-                Err(Fail::Transient(e, _)) if started || attempt >= MAX_ATTEMPTS => return Err(LlmError::Other(e)),
+                Err(Fail::Transient(why, _)) if started || attempt >= MAX_ATTEMPTS => {
+                    return Err(LlmError::Interrupted { why, partial: started });
+                }
                 Err(Fail::Transient(e, after)) => (e, after),
                 Err(Fail::Again) => continue,
             };
@@ -411,6 +419,19 @@ fn is_overflow(status: u16, low: &str) -> bool {
         .any(|p| low.contains(p))
 }
 
+/// The context limit that an overflow error mentions, as in `213462 tokens >
+/// 200000 maximum` or `maximum context length is 128000 tokens`.
+pub fn stated_limit(e: &str) -> Option<usize> {
+    let low = e.to_lowercase().replace(',', "");
+    let number = |s: &str| {
+        let digits: String = s.trim_start().chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<usize>().ok().filter(|n| (4096..=100_000_000).contains(n))
+    };
+    ["maximum context length is", "context window of", "context length of", "limit of", ">"]
+        .iter()
+        .find_map(|p| number(low.split_once(p)?.1))
+}
+
 /// The innermost cause carries the useful part ("connection refused").
 fn root(e: &dyn std::error::Error) -> String {
     let mut c = e;
@@ -459,5 +480,18 @@ pub fn msg_tokens(m: &Msg) -> usize {
         Msg::User { text } => estimate_tokens(text),
         Msg::Assistant(a) => estimate_tokens(&a.text) + a.calls.iter().map(|c| 12 + estimate_tokens(&c.args)).sum::<usize>(),
         Msg::Tool { content, .. } => estimate_tokens(content),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stated_limit;
+
+    #[test]
+    fn limits_are_read_from_errors() {
+        assert_eq!(stated_limit("prompt is too long: 213462 tokens > 200000 maximum"), Some(200_000));
+        assert_eq!(stated_limit("This model's maximum context length is 128,000 tokens. However"), Some(128_000));
+        assert_eq!(stated_limit("context_length_exceeded"), None);
+        assert_eq!(stated_limit("HTTP 400: limit of 3 images"), None);
     }
 }

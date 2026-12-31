@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -55,6 +55,9 @@ pub struct Workspace {
     entries: RwLock<Vec<Entry>>,
     /// Folders opened as a whole.
     folders: RwLock<Vec<PathBuf>>,
+    /// What the analyst opened, as opposed to what the agent added: folders,
+    /// and single files where the folder around them is not one program's.
+    trusted: RwLock<Vec<PathBuf>>,
     project: RwLock<PathBuf>,
     /// The analyst chose the project folder, so opening folders leaves it alone.
     pinned: AtomicBool,
@@ -93,6 +96,52 @@ fn normal(p: &Path) -> PathBuf {
         }
     }
     o
+}
+
+/// Dot files and folders often hold secrets, or settings that make other tools
+/// run code.
+pub fn hidden(rel: &Path) -> bool {
+    rel.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s.starts_with('.') && s != ".gitignore"
+    })
+}
+
+/// Whether a path names another computer or a device. Even checking that such a
+/// path exists can send the user's credentials over the network.
+pub fn is_remote(p: &Path) -> bool {
+    match p.components().next() {
+        Some(Component::Prefix(x)) => !matches!(x.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+        _ => false,
+    }
+}
+
+/// Whether `p` is ordinary content of `root`: not hidden, also not behind a
+/// Windows short name such as `GIT~1`, and not reached through a link.
+fn plainly_inside(root: &Path, p: &Path) -> bool {
+    let Ok(rel) = p.strip_prefix(root) else { return false };
+    if hidden(rel) {
+        return false;
+    }
+    // Top down, so that nothing behind a link is touched.
+    let mut at = root.to_path_buf();
+    for c in rel.components() {
+        at.push(c);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.is_symlink() => return false,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    really_inside(root, p) != Some(false)
+}
+
+/// The same question for where a path really leads. None if the root does not
+/// exist yet, so there is nothing in it to be misled by.
+fn really_inside(root: &Path, p: &Path) -> Option<bool> {
+    let root = root.canonicalize().ok()?;
+    let real = p.ancestors().find(|a| a.exists()).and_then(|a| a.canonicalize().ok());
+    Some(real.is_some_and(|r| r.strip_prefix(&root).is_ok_and(|rel| !hidden(rel))))
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -174,6 +223,47 @@ impl Workspace {
         let b = self.load(path)?;
         *self.current.write().unwrap() = Some(b.clone());
         Ok(b)
+    }
+
+    /// The analyst opened this, so what belongs to it may be read freely.
+    pub fn trust(&self, p: &Path) {
+        let Ok(p) = std::path::absolute(p) else { return };
+        let p = normal(&p);
+        let p = if p.is_dir() { p } else { program_root(&p).unwrap_or(p) };
+        let mut v = self.trusted.write().unwrap();
+        if !v.contains(&p) {
+            v.push(p);
+        }
+    }
+
+    pub fn is_trusted(&self, p: &Path) -> bool {
+        std::path::absolute(p).is_ok_and(|p| self.trusted.read().unwrap().contains(&normal(&p)))
+    }
+
+    pub fn trusted(&self) -> Vec<PathBuf> {
+        self.trusted.read().unwrap().clone()
+    }
+
+    /// Whether the agent may read a file or folder without asking.
+    pub fn may_read(&self, p: &Path) -> bool {
+        let project = self.project();
+        // Without a project, that folder is just where Riven was started. Its
+        // listing is harmless, but not everything in it is.
+        p == project || (self.has_project() && plainly_inside(&project, p)) || self.trusted().iter().any(|t| plainly_inside(t, p))
+    }
+
+    /// The place outside the workspace that opening `what` as a binary would
+    /// read, if the analyst has to agree first. Programs and libraries on this
+    /// computer need no agreement, so that a trail can be followed.
+    pub fn opens_outside(&self, what: &str) -> Option<PathBuf> {
+        let named = as_path(what);
+        let free = |p: &Path| self.may_read(p) || self.entries.read().unwrap().iter().any(|e| e.path == p);
+        if is_remote(&named) {
+            return Some(normal(&named)).filter(|p| !free(p));
+        }
+        let p = self.direct(what)?;
+        let binary = || !is_remote(&p) && std::fs::metadata(&p).is_ok_and(|m| m.is_file() && sniff(&p, m.len()).is_some());
+        (!free(&p) && !binary()).then_some(p)
     }
 
     /// Make an analysed binary the current target.
@@ -356,26 +446,32 @@ impl Workspace {
         v
     }
 
+    /// The existing file or folder that a full or relative path means.
+    fn direct(&self, what: &str) -> Option<PathBuf> {
+        let path = as_path(what);
+        if path.as_os_str().is_empty() || what.contains('*') {
+            return None;
+        }
+        let mut bases: Vec<PathBuf> = vec![];
+        if let Some(b) = self.current() {
+            bases.extend(b.img.path.parent().map(Path::to_path_buf));
+        }
+        bases.extend(self.program_folders());
+        bases.push(self.project());
+        bases.iter().map(|b| normal(&b.join(&path))).find(|p| p.exists())
+    }
+
     /// Find files or folders from a path, a file name, part of a path, or a
     /// pattern with `*`. Looks where the open binaries live.
     pub fn locate(&self, what: &str) -> Vec<PathBuf> {
-        let t = what.trim().trim_matches(['"', '`', '\'']);
+        let t = unquote(what);
         if t.is_empty() {
             return vec![];
         }
-        let as_path = PathBuf::from(if cfg!(windows) { t.to_string() } else { t.replace('\\', "/") });
-        let roots = self.program_folders();
-        if !t.contains('*') {
-            let mut bases: Vec<PathBuf> = vec![];
-            if let Some(b) = self.current() {
-                bases.extend(b.img.path.parent().map(Path::to_path_buf));
-            }
-            bases.extend(roots.iter().cloned());
-            bases.push(self.project());
-            if let Some(p) = bases.iter().map(|b| normal(&b.join(&as_path))).find(|p| p.exists()) {
-                return vec![p];
-            }
+        if let Some(p) = self.direct(t) {
+            return vec![p];
         }
+        let roots = self.program_folders();
         let low = |s: &str| s.replace('\\', "/").to_lowercase();
         let want = low(t);
         let want = want.trim_start_matches("./");
@@ -508,20 +604,7 @@ impl Workspace {
         }
         let root = self.project();
         let Ok(rel) = p.strip_prefix(&root) else { return false };
-        let hidden = |c: Component| {
-            let s = c.as_os_str().to_string_lossy();
-            s.starts_with('.') && s != ".gitignore"
-        };
-        if rel.as_os_str().is_empty() || rel.components().any(hidden) {
-            return false;
-        }
-        let real = p.ancestors().find(|a| a.exists()).and_then(|a| a.canonicalize().ok());
-        match (real, root.canonicalize()) {
-            (Some(a), Ok(r)) => a.starts_with(r),
-            // A project folder that does not exist yet has no links in it.
-            (_, Err(_)) => true,
-            _ => false,
-        }
+        !rel.as_os_str().is_empty() && !hidden(rel) && really_inside(&root, p) != Some(false)
     }
 
     pub fn note_read(&self, p: &Path, d: &[u8]) {
@@ -616,6 +699,15 @@ impl Workspace {
         out.sort_by_key(|f| f.0.to_string_lossy().to_lowercase());
         out
     }
+}
+
+fn unquote(s: &str) -> &str {
+    s.trim().trim_matches(['"', '`', '\''])
+}
+
+fn as_path(what: &str) -> PathBuf {
+    let t = unquote(what);
+    if cfg!(windows) { t.into() } else { t.replace('\\', "/").into() }
 }
 
 fn is_executable_name(p: &Path) -> bool {
@@ -808,6 +900,57 @@ mod tests {
             assert!(!w.is_project_file(&w.resolve(bad)), "{bad}");
         }
         assert!(!w.is_project_file(&w.resolve(&std::env::temp_dir().join("elsewhere.txt").to_string_lossy())));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_names_do_not_hide_hidden_folders() {
+        let (_d, w) = ws();
+        std::fs::create_dir_all(w.resolve(".git/hooks")).unwrap();
+        // Not every volume makes short names.
+        if w.resolve("GIT~1").exists() {
+            let p = w.resolve("GIT~1/hooks/pre-commit");
+            assert!(!w.is_project_file(&p) && !w.may_read(&p));
+        }
+    }
+
+    #[test]
+    fn reading_is_free_only_where_the_analyst_pointed() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        for f in ["start/notes.txt", "app/readme.txt", "app/.env", "other/secret.txt", "other/lib/x.txt"] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x".repeat(100)).unwrap();
+        }
+        for f in ["app/app.exe", "other/tool.exe"] {
+            std::fs::copy(std::env::current_exe().unwrap(), root.join(f)).unwrap();
+        }
+        let w = Workspace::new(root.join("start"));
+        w.trust(&root.join("app/app.exe"));
+        w.open(&root.join("app/app.exe")).unwrap();
+        let ok = |p: &str| w.may_read(&root.join(p));
+        assert!(ok("app/readme.txt") && ok("app") && ok("start"));
+        assert!(!ok("app/.env") && !ok("other/secret.txt") && !ok("other"));
+        assert!(!ok("start/notes.txt"), "nobody chose the folder Riven was started in");
+        // A program can be opened from anywhere, but does not open up its folder.
+        let asks = |p: &str| w.opens_outside(&root.join(p).to_string_lossy()).is_some();
+        assert!(!asks("other/tool.exe") && asks("other/secret.txt") && asks("other") && !asks("app"));
+        w.load(&root.join("other/tool.exe")).unwrap();
+        assert!(!ok("other/secret.txt"));
+        w.set_project(&root.join("start")).unwrap();
+        assert!(w.may_read(&root.join("start/notes.txt")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn other_computers_are_never_contacted_unasked() {
+        let (_d, w) = ws();
+        for p in [r"\\host.invalid\s\x", "//host.invalid/s/x", r"\\?\UNC\host.invalid\s\x", r"\\.\pipe\x"] {
+            assert!(is_remote(&w.resolve(p)) && !w.may_read(&w.resolve(p)), "{p}");
+            assert!(w.opens_outside(&format!(" `{p}` ")).is_some(), "{p}");
+        }
+        assert!(!is_remote(&w.project()));
     }
 
     #[test]

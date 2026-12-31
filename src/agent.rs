@@ -34,6 +34,8 @@ pub enum Event {
         bytes: usize,
     },
     MessageEnd,
+    /// The reply broke off and will be asked for again: forget what it said.
+    Discard,
     ToolStart {
         id: String,
         name: String,
@@ -53,6 +55,8 @@ pub enum Event {
     Usage {
         total: Usage,
         context: usize,
+        /// Tokens the model can hold, as far as the agent knows.
+        window: usize,
     },
     Notice(String),
     /// The goal changed: progress, or a new status.
@@ -70,6 +74,12 @@ pub enum Cmd {
     Clear,
     Load(Box<Meta>, Vec<Msg>),
 }
+
+/// Times a reply that broke off is asked for again in an ordinary turn.
+const RETRIES: u32 = 3;
+/// The same while a goal is active, which nobody may be watching. With the
+/// waits in between this rides out an outage of about an hour.
+const GOAL_RETRIES: u32 = 20;
 
 pub type SharedGoal = Arc<Mutex<Option<Goal>>>;
 
@@ -94,6 +104,7 @@ pub struct Agent {
     /// Hash of the target the model has been told about.
     announced: Option<String>,
     goal: SharedGoal,
+    choice: Choice,
     /// The goal the model has been told about.
     goal_told: Option<String>,
     tx: mpsc::UnboundedSender<Event>,
@@ -171,7 +182,12 @@ pub fn visible(text: &str) -> &str {
     text.strip_prefix(OPEN).and_then(|t| t.split_once(CLOSE)).map_or(text, |t| t.1.trim_start())
 }
 
+/// The client chosen last, and its context window. A running turn takes it up
+/// at the next step.
+pub type Choice = Arc<Mutex<Option<(Arc<Client>, usize)>>>;
+
 pub struct Shared {
+    pub choice: Choice,
     pub approval: Arc<RwLock<Approval>>,
     pub inbox: Arc<Mutex<Vec<String>>>,
     /// Id of the saved session; empty until something is saved.
@@ -185,6 +201,7 @@ impl Agent {
         let inbox: Arc<Mutex<Vec<String>>> = Arc::default();
         let saved: Arc<Mutex<String>> = Arc::default();
         let goal: SharedGoal = Arc::default();
+        let choice: Choice = Arc::default();
         let a = Agent {
             client: None,
             msgs: vec![],
@@ -201,11 +218,12 @@ impl Agent {
             saved: saved.clone(),
             announced: None,
             goal: goal.clone(),
+            choice: choice.clone(),
             goal_told: None,
             tools,
             tx,
         };
-        (a, Shared { approval, inbox, session: saved, goal })
+        (a, Shared { approval, inbox, session: saved, goal, choice })
     }
 
     /// Serve commands until the sender is dropped.
@@ -272,7 +290,8 @@ impl Agent {
     }
 
     fn usage(&self) {
-        self.emit(Event::Usage { total: self.meta.usage, context: if self.msgs.is_empty() { 0 } else { self.context() } });
+        let context = if self.msgs.is_empty() { 0 } else { self.context() };
+        self.emit(Event::Usage { total: self.meta.usage, context, window: self.window });
     }
 
     fn save(&mut self) {
@@ -286,6 +305,7 @@ impl Agent {
         let single = ws.entries().into_iter().map(|e| e.path).filter(|p| !self.meta.open.iter().any(|f| p.starts_with(f)));
         let single: Vec<_> = single.collect();
         self.meta.open.extend(single);
+        self.meta.trusted = ws.trusted();
         self.meta.project = Some(ws.project());
         self.meta.project_chosen = ws.has_project();
         self.meta.goal = self.goal.lock().unwrap().clone();
@@ -388,9 +408,9 @@ impl Agent {
     }
 
     async fn run(&mut self, cancel: &CancellationToken) -> Result<(), LlmError> {
-        let Some(client) = self.client.clone() else {
+        if self.client.is_none() {
             return Err(LlmError::Other("no model selected; use /provider and /model".into()));
-        };
+        }
         // Engines that are still starting would be missing from the tool list.
         tokio::select! {
             _ = self.tools.mcp.settle(Duration::from_secs(12)) => {}
@@ -402,16 +422,24 @@ impl Agent {
         let mut limit = self.max_steps;
         let mut idle = 0;
         let mut step = 0;
+        let mut failures = 0;
         loop {
+            // The analyst can switch models while a long turn goes on.
+            let choice = self.choice.lock().unwrap().take();
+            if let Some((c, window)) = choice {
+                self.set_client(c, window);
+            }
+            let Some(client) = self.client.clone() else { return Ok(()) };
             if self.goal_active() {
                 limit = self.goal_steps;
             }
             if step >= limit {
                 break;
             }
-            step += 1;
             if self.context() * 10 > self.window * 8 {
-                self.compact(cancel, false).await?;
+                if let Err(e) = self.compact(cancel, false).await {
+                    self.outlast(e, &mut failures, cancel).await?;
+                }
                 if cancel.is_cancelled() {
                     return Ok(());
                 }
@@ -424,11 +452,30 @@ impl Agent {
                 Err(LlmError::ContextOverflow(e)) if !overflowed => {
                     overflowed = true;
                     self.emit(Event::Notice(format!("{e}; compacting")));
-                    self.compact(cancel, true).await?;
+                    // Remember the real limit, so that this happens only once.
+                    if let Some(n) = crate::llm::stated_limit(&e).filter(|n| *n < self.window) {
+                        self.window = n;
+                        self.usage();
+                    }
+                    // If this fails for good, the overflow comes back as an error.
+                    if let Err(e) = self.compact(cancel, true).await {
+                        self.outlast(e, &mut failures, cancel).await?;
+                        overflowed = false;
+                    }
                     continue;
                 }
-                r => r?,
+                Err(e) => {
+                    self.outlast(e, &mut failures, cancel).await?;
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Ok(r) => r,
             };
+            step += 1;
+            failures = 0;
+            overflowed = false;
             self.emit(Event::MessageEnd);
             if let Some(g) = self.goal.lock().unwrap().as_mut().filter(|g| g.active()) {
                 g.steps += 1;
@@ -493,6 +540,30 @@ impl Agent {
         let how = if self.goal_active() { "/goal resume continues" } else { "send any message to continue" };
         self.pause_goal();
         self.emit(Event::Notice(format!("paused after {limit} steps; {how}")));
+        Ok(())
+    }
+
+    /// Wait after a failure that may pass, so the same request can be made again.
+    /// Gives the error back if it is final or has come too often in a row.
+    async fn outlast(&self, e: LlmError, failures: &mut u32, cancel: &CancellationToken) -> Result<(), LlmError> {
+        let LlmError::Interrupted { why, partial } = &e else { return Err(e) };
+        let max = match (self.goal_active(), partial) {
+            (true, _) => GOAL_RETRIES,
+            (false, true) => RETRIES,
+            // The client has tried several times already.
+            (false, false) => 0,
+        };
+        if *failures >= max {
+            return Err(e);
+        }
+        let wait = Duration::from_secs((1 << (*failures).min(9)).min(300));
+        *failures += 1;
+        self.emit(Event::Discard);
+        self.emit(Event::Notice(format!("{why}. Asking again in {wait:.0?} ({failures} of {max})")));
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = cancel.cancelled() => {}
+        }
         Ok(())
     }
 
@@ -562,7 +633,13 @@ impl Agent {
     /// One call that may need approval.
     async fn one(&mut self, c: &crate::llm::Call, cancel: &CancellationToken) -> Output {
         let risk = parse_args(&c.args).map(|a| self.tools.risk(&c.name, &a)).unwrap_or(Risk::Safe);
-        if let Risk::Act { what, scope, edit } = risk {
+        // Reading is not a change, so read-only mode asks instead of refusing.
+        let ask = match risk {
+            Risk::Safe => None,
+            Risk::Read { what, scope } => Some((what, scope, false, true)),
+            Risk::Act { what, scope, edit } => Some((what, scope, edit, false)),
+        };
+        if let Some((what, scope, edit, read)) = ask {
             let mode = *self.approval.read().unwrap();
             let denied = |why: &str| {
                 self.emit(Event::ToolStart {
@@ -577,13 +654,17 @@ impl Agent {
             if cancel.is_cancelled() {
                 return denied("cancelled by the user");
             }
-            if mode == Approval::Readonly {
+            if mode == Approval::Readonly && !read {
                 return denied("refused: Riven is in read-only mode, so nothing that runs code or changes files is allowed");
             }
-            let ask = mode == Approval::Ask || (mode == Approval::Edits && !edit);
+            let ask = mode != Approval::Unrestricted && !(mode == Approval::Edits && edit);
             if ask && !self.allowed.contains(&scope) {
                 let (tx, rx) = oneshot::channel();
-                self.emit(Event::Approve { name: c.name.clone(), what, scope: scope.clone(), reply: tx });
+                // Name the engine tool that will run, not the one that passes the call on.
+                let args = parse_args(&c.args).unwrap_or_default();
+                let inner = args["name"].as_str().filter(|_| c.name == "mcp_call");
+                let name = inner.unwrap_or(&c.name).to_string();
+                self.emit(Event::Approve { name, what, scope: scope.clone(), reply: tx });
                 let d = tokio::select! {
                     d = rx => d.unwrap_or(Decision::No),
                     _ = cancel.cancelled() => Decision::No,

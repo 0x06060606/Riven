@@ -321,6 +321,7 @@ impl Approval {
             "write_file" => "Write this file?".into(),
             "edit_file" => "Make this change?".into(),
             "patch_bytes" => "Write a patched copy?".into(),
+            _ if self.scope.starts_with("read in ") => "Read outside the workspace?".into(),
             _ => format!("Let {} run {name}?", engine.as_deref().unwrap_or("the engine")),
         };
         buf.set_stringn(a.x + 3, a.y + 1, verb, a.width as usize - 4, t.fg(t.warn).add_modifier(ratatui::style::Modifier::BOLD));
@@ -341,6 +342,7 @@ impl Approval {
         let always = match self.name.as_str() {
             _ if self.scope == crate::tools::EDITS => "allow all edits in this project",
             "run_command" => "always this exact command",
+            _ if self.scope.starts_with("read in ") => "always in this folder",
             _ => "always for this",
         };
         let mut l = vec![];

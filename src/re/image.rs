@@ -90,7 +90,28 @@ pub struct Import {
     pub slot: u64,
 }
 
+/// Memory left for names. Tables in a crafted file can point at the same text
+/// over and over, so that a few kilobytes would unfold into gigabytes.
+#[derive(Default)]
+struct Room(usize);
+
+impl Room {
+    /// Far more than honest tables need, which hold most names only once.
+    fn of(file: usize) -> Room {
+        Room((64 << 20) + file.saturating_mul(8))
+    }
+
+    /// Whether there is room for one more entry with this much text.
+    fn take(&mut self, text: usize) -> bool {
+        let cost = text + 128;
+        let ok = cost <= self.0;
+        self.0 = if ok { self.0 - cost } else { 0 };
+        ok
+    }
+}
+
 pub struct Image {
+    room: Room,
     pub path: PathBuf,
     pub data: Vec<u8>,
     pub format: Format,
@@ -211,6 +232,7 @@ impl Image {
             facts.push(("universal".into(), note));
         }
         let mut img = Image {
+            room: Room::of(data.len()),
             path,
             data: Vec::new(),
             format: Format::Raw,
@@ -348,6 +370,9 @@ impl Image {
                 Format::Raw => {}
             }
         }
+        if self.room.0 == 0 {
+            self.facts.push(("names".into(), "cut short: the tables repeat far too much text to be genuine".into()));
+        }
         self.symbols.par_iter_mut().for_each(|s| s.name = demangle(&s.name));
         self.export_raw = self.exports.iter().map(|e| e.0.clone()).collect();
         self.exports.par_iter_mut().for_each(|e| e.0 = demangle(&e.0));
@@ -374,12 +399,19 @@ impl Image {
                 SymbolKind::Data | SymbolKind::Unknown | SymbolKind::Label => false,
                 _ => continue,
             };
+            if !self.room.take(name.len()) {
+                break;
+            }
             let name = if self.format == Format::MachO { name.strip_prefix('_').unwrap_or(name) } else { name };
             self.symbols.push(Symbol { name: name.into(), addr: s.address(), size: s.size(), is_func });
         }
         if let Ok(ex) = f.exports() {
             for e in ex.flatten() {
                 let object::ExportTarget::Address { address: addr } = e.target() else { continue };
+                let len = if let object::read::NameOrOrdinal::Name(n) = e.name() { n.len() } else { 0 };
+                if !self.room.take(len) {
+                    break;
+                }
                 let name = match e.name() {
                     object::read::NameOrOrdinal::Name(n) => String::from_utf8_lossy(n).into_owned(),
                     object::read::NameOrOrdinal::Ordinal(o) => format!("ordinal_{o}"),
@@ -435,6 +467,7 @@ impl Image {
         let off = |rva: u64| self.va_to_off_in(rd.d.len(), base.wrapping_add(rva));
         let mut imports = Vec::new();
         let mut libs = Vec::new();
+        let mut room = Room(self.room.0);
         let mut walk = |lib: String, ilt: u64, iat: u64| {
             for i in 0..20_000u64 {
                 let Some(o) = off(ilt + i * ptr) else { break };
@@ -448,6 +481,9 @@ impl Image {
                         _ => break,
                     }
                 };
+                if !room.take(lib.len() + name.len()) {
+                    break;
+                }
                 imports.push(Import { lib: lib.clone(), name, raw: String::new(), slot: base.wrapping_add(iat + i * ptr) });
             }
         };
@@ -544,6 +580,7 @@ impl Image {
             .unwrap_or(0);
         let cert = dir(4).map_or(0, |d| d.1 as usize);
         let overlay = rd.d.len().saturating_sub(end).saturating_sub(cert);
+        self.room = room;
         self.imports = imports;
         self.libs = libs;
         self.unwind = unwind;
@@ -621,6 +658,9 @@ impl Image {
         if let Ok(im) = f.imports() {
             for i in im.flatten() {
                 let Some(name) = i.name().into_name() else { continue };
+                if !self.room.take(name.len() + i.library().len()) {
+                    break;
+                }
                 let name = String::from_utf8_lossy(name).into_owned();
                 let lib = String::from_utf8_lossy(i.library()).into_owned();
                 self.imports.push(Import { lib, name, raw: String::new(), slot: 0 });
@@ -713,7 +753,11 @@ impl Image {
         let mut next = extern_base.next_multiple_of(0x1000);
         let extern_start = next;
         for s in f.symbols() {
-            let name = s.name().unwrap_or("").to_string();
+            let name = s.name().unwrap_or("");
+            if !self.room.take(name.len()) {
+                break;
+            }
+            let name = name.to_string();
             let va = match s.section_index().and_then(|i| bases.get(&i.0)) {
                 Some(b) => {
                     let sec = s.section_index().and_then(|i| f.section_by_index(i).ok());
@@ -807,6 +851,8 @@ impl Image {
         let mut o = if is64 { 32 } else { 28 };
         let (mut symtab, mut indirect, mut starts, mut signed, mut main) = (None, None, None, false, None);
         let mut ptr_sections = Vec::new();
+        let mut segments = Vec::new();
+        let mut rebase = None;
         for _ in 0..ncmds.min(4096) {
             let (Some(cmd), Some(size)) = (rd.u32(o), rd.u32(o + 4)) else { break };
             if size < 8 {
@@ -818,6 +864,7 @@ impl Image {
                 0x0b => indirect = Some((u(56), u(60))),
                 0x0c | 0x18 | 0x1f => self.libs.extend(rd.cstr(o + u(8))),
                 0x1d => signed = true,
+                0x22 => rebase = Some((u(8), u(12))),
                 0x28 => main = rd.u64(o + 8),
                 0x26 => starts = Some((u(8), u(12))),
                 0x1b => {
@@ -825,6 +872,7 @@ impl Image {
                     self.facts.push(("uuid".into(), id));
                 }
                 0x19 if is64 => {
+                    segments.push(rd.u64(o + 24).unwrap_or(0));
                     if self.base == 0 && rd.d.get(o + 8..o + 14) == Some(b"__TEXT") {
                         self.base = rd.u64(o + 24).unwrap_or(0);
                     }
@@ -863,6 +911,9 @@ impl Image {
                     }
                     let n = symoff + ix * 16;
                     let Some(name) = rd.u32(n).and_then(|x| rd.cstr(stroff + x as usize)) else { continue };
+                    if !self.room.take(name.len()) {
+                        break;
+                    }
                     let name = name.strip_prefix('_').unwrap_or(&name).to_string();
                     let at = va + i as u64 * step;
                     if ty == 8 {
@@ -872,6 +923,14 @@ impl Image {
                         let lib = ord.checked_sub(1).and_then(|i| self.libs.get(i)).cloned().unwrap_or_default();
                         self.imports.push(Import { lib, name, raw: String::new(), slot: at });
                     }
+                }
+            }
+        }
+        if let Some((off, size)) = rebase {
+            let table = rd.d.get(off..off.saturating_add(size).min(rd.d.len())).unwrap_or(&[]);
+            for at in rebased(table, &segments, rd.d.len() / 8) {
+                if let Some(v) = self.va_to_off_in(rd.d.len(), at).and_then(|o| rd.u64(o)) {
+                    self.relative.push((at, v));
                 }
             }
         }
@@ -899,7 +958,8 @@ impl Image {
         let canary =
             self.imports.iter().any(|i| i.name == "__stack_chk_fail") || self.stubs.iter().any(|s| s.1 == "__stack_chk_fail");
         self.hardening =
-            vec![("PIE".into(), flags & 0x20_0000 != 0), ("Stack canary".into(), canary), ("Code signature".into(), signed)];
+            // The flag is for programs; libraries can always be moved.
+            vec![("PIE".into(), flags & 0x20_0000 != 0 || matches!(ftype, 6 | 8 | 11)), ("Stack canary".into(), canary), ("Code signature".into(), signed)];
     }
 
     // ---- address space -----------------------------------------------------
@@ -946,6 +1006,60 @@ impl Image {
     pub fn file_name(&self) -> String {
         self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     }
+}
+
+/// Addresses of the pointers that a Mach-O rebase table lists. `max` bounds the
+/// result, because a few bytes can ask for any number of repetitions.
+fn rebased(table: &[u8], segments: &[u64], max: usize) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let uleb = |i: &mut usize| -> u64 {
+        let (mut v, mut shift) = (0u64, 0);
+        while let Some(b) = table.get(*i) {
+            *i += 1;
+            v |= ((b & 0x7f) as u64) << shift;
+            shift += 7;
+            if b & 0x80 == 0 || shift > 56 {
+                break;
+            }
+        }
+        v
+    };
+    let mut at = 0u64;
+    while let Some(b) = table.get(i) {
+        i += 1;
+        let imm = (b & 0xf) as u64;
+        // (pointers, bytes between them)
+        let (n, skip) = match b >> 4 {
+            0 => break,
+            1 => continue,
+            2 => {
+                at = segments.get(imm as usize).copied().unwrap_or(0).wrapping_add(uleb(&mut i));
+                continue;
+            }
+            3 => {
+                at = at.wrapping_add(uleb(&mut i));
+                continue;
+            }
+            4 => {
+                at = at.wrapping_add(imm * 8);
+                continue;
+            }
+            5 => (imm, 0),
+            6 => (uleb(&mut i), 0),
+            7 => (1, uleb(&mut i)),
+            8 => (uleb(&mut i), uleb(&mut i)),
+            _ => break,
+        };
+        for _ in 0..n {
+            if out.len() >= max {
+                return out;
+            }
+            out.push(at);
+            at = at.wrapping_add(8).wrapping_add(skip);
+        }
+    }
+    out
 }
 
 /// The binary search table in `.eh_frame_hdr`, with lengths from each FDE.
@@ -1057,10 +1171,69 @@ mod tests {
     }
 
     #[test]
+    fn rebase_tables() {
+        // Segment 1 + 0x10, two pointers, skip 0x20, one, then one with a gap.
+        let t = [0x11, 0x21, 0x10, 0x52, 0x30, 0x20, 0x51, 0x70, 0x08, 0x51, 0x00, 0x51];
+        assert_eq!(rebased(&t, &[0, 0x4000], 99), [0x4010, 0x4018, 0x4040, 0x4048, 0x4058]);
+        // Endless repetition stops at the limit, and a cut-off table is no harm.
+        assert_eq!(rebased(&[0x20, 0, 0x60, 0xff, 0xff, 0xff, 0xff, 0x7f], &[0], 10).len(), 10);
+        assert!(rebased(&[0x21], &[], 10).is_empty());
+    }
+
+    #[test]
     fn entropy_bounds() {
         assert_eq!(entropy(&[0; 100]), 0.0);
         let all: Vec<u8> = (0..=255).collect();
         assert!((entropy(&all) - 8.0).abs() < 1e-4);
+    }
+
+    /// A small PE whose import descriptors all share one long table.
+    fn pe_with_repeated_imports(libs: usize, names: usize) -> Vec<u8> {
+        const VA: usize = 0x1000;
+        const OFF: usize = 0x400;
+        let table = (VA + (libs + 1) * 20).next_multiple_of(16);
+        let name = table + (names + 1) * 8;
+        let lib = name + 16;
+        let size = lib + 16 - VA;
+        let mut d = vec![0u8; OFF + size];
+        let mut put = |o: usize, b: &[u8]| d[o..o + b.len()].copy_from_slice(b);
+        let w = |v: usize| (v as u32).to_le_bytes();
+        put(0, b"MZ");
+        put(0x3c, &w(0x80));
+        put(0x80, b"PE\0\0\x64\x86\x01\0");
+        put(0x94, &[240, 0, 0x22, 0]);
+        let opt = 0x98;
+        put(opt, &[0x0b, 0x02]);
+        put(opt + 24, &0x1_4000_0000u64.to_le_bytes());
+        for (o, v) in [(32, 0x1000), (36, 0x200), (56, size + 0x2000), (60, OFF), (68, 3), (108, 16), (120, VA), (124, size)] {
+            put(opt + o, &w(v));
+        }
+        let sec = opt + 240;
+        put(sec, b".rdata");
+        for (o, v) in [(8, size), (12, VA), (16, size), (20, OFF), (36, 0x4000_0040)] {
+            put(sec + o, &w(v));
+        }
+        for i in 0..libs {
+            for (o, v) in [(0, table), (12, lib), (16, table)] {
+                put(OFF + i * 20 + o, &w(v));
+            }
+        }
+        (0..names).for_each(|i| put(table - VA + OFF + i * 8, &w(name)));
+        put(name - VA + OFF + 2, b"SomeApi");
+        put(lib - VA + OFF, b"a.dll");
+        d
+    }
+
+    #[test]
+    fn repeated_tables_do_not_eat_the_memory() {
+        let few = Image::from_bytes("t".into(), pe_with_repeated_imports(3, 50)).unwrap();
+        assert_eq!(few.imports.len(), 150);
+        assert!(!few.facts.iter().any(|f| f.0 == "names"));
+        let d = pe_with_repeated_imports(4000, 19_999);
+        assert!(d.len() < 300_000);
+        let many = Image::from_bytes("t".into(), d).unwrap();
+        assert!(many.imports.len() < 600_000, "{}", many.imports.len());
+        assert!(many.facts.iter().any(|f| f.0 == "names"));
     }
 
     #[test]

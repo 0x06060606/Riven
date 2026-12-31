@@ -81,7 +81,7 @@ pub async fn run(cfg: Config, o: Options) -> Result<()> {
         app.resume(m, v);
     }
     if !targets.is_empty() {
-        app.open(targets, None);
+        app.open(targets);
     }
 
     let screen = Screen::enter(mouse)?;

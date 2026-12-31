@@ -138,8 +138,10 @@ fn sweep_x86(img: &Image, start: u64, code: &[u8], (lo, hi): (u64, u64), got: Op
     let mut dec = Decoder::with_ip(bits, code, start, DecoderOptions::NONE);
     let mut ins = Instruction::default();
     let end = start + code.len() as u64;
+    let in_image = |v: u64| v >= lo && v < hi;
     // Below 64 KiB an absolute value is far more likely a size than a pointer.
-    let in_image = |v: u64| v >= lo.max(0x1_0000) && v < hi;
+    // Relative ones are exact, and libraries often start at address 0.
+    let pointer = |v: u64| v >= 0x1_0000 && in_image(v);
     while dec.can_decode() {
         let pos = dec.position();
         dec.decode_out(&mut ins);
@@ -177,6 +179,8 @@ fn sweep_x86(img: &Image, start: u64, code: &[u8], (lo, hi): (u64, u64), got: Op
                         t
                     } else if ins.is_ip_rel_memory_operand() {
                         ins.ip_rel_memory_address()
+                    } else if !pointer(ins.memory_displacement64()) {
+                        continue;
                     } else if ins.memory_base() == Register::None || bits == 32 {
                         ins.memory_displacement64()
                     } else {
@@ -197,7 +201,7 @@ fn sweep_x86(img: &Image, start: u64, code: &[u8], (lo, hi): (u64, u64), got: Op
                 }
                 OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64 => {
                     let v = ins.immediate(i);
-                    if in_image(v) && img.section_at(v).is_some() {
+                    if pointer(v) && img.section_at(v).is_some() {
                         push(v, XKind::Ref);
                     }
                     let v = v as u32;
@@ -383,6 +387,15 @@ fn sweep(img: &Image, a: &mut Analysis) {
     let plt = |v: u64| img.section_at(v).is_some_and(|s| s.name.starts_with(".plt"));
     let slots: HashMap<u64, &str> = img.imports.iter().filter(|i| i.slot != 0).map(|i| (i.slot, i.name.as_str())).collect();
 
+    // ELF libraries call their own exports through the PLT too, so that another
+    // library can replace them. Such a stub stands for the function itself.
+    let own: HashMap<u64, u64> = if img.sections.iter().any(|s| s.name.starts_with(".plt")) {
+        img.relative.iter().copied().filter(|r| img.is_exec(r.1)).collect()
+    } else {
+        HashMap::new()
+    };
+    let mut forward: HashMap<u64, u64> = HashMap::new();
+
     let mut starts = seeds;
     let mut prev = 0;
     for x in &to {
@@ -390,15 +403,45 @@ fn sweep(img: &Image, a: &mut Analysis) {
             prev = x.to;
             starts.push(x.to);
         }
+        // Small functions that call nothing have no unwind entry. If only a table
+        // or a vtable leads to one, that pointer is all there is to go by.
+        // Without unwind data it could just as well be a case of a switch.
+        if x.kind == XKind::Ptr
+            && !spans.is_empty()
+            && !inside(x.to)
+            && (img.arch != Arch::Arm64 || x.to.is_multiple_of(4))
+            && img.is_exec(x.to)
+            && img.va_to_off(x.to).is_some()
+        {
+            starts.push(x.to);
+        }
         // A jump through an import slot is a thunk: `jmp [iat]` or a PLT entry.
-        let via_slot = x.kind == XKind::Jump || (x.kind == XKind::Read && img.arch == Arch::Arm64 && plt(x.from));
+        let via_slot = x.kind == XKind::Jump
+            || (x.kind == XKind::Read && img.arch == Arch::Arm64 && (plt(x.from) || stub(img, x.from).is_some()));
+        if via_slot
+            && plt(x.from)
+            && let Some(f) = own.get(&x.to)
+        {
+            forward.insert(plt_entry(img, x.from), *f);
+        }
         if via_slot && let Some(name) = slots.get(&x.to) {
-            let at = if plt(x.from) { plt_entry(img, x.from) } else { x.from };
+            let at = if plt(x.from) { plt_entry(img, x.from) } else { stub(img, x.from).unwrap_or(x.from) };
             a.thunks.insert(at, name.to_string());
             if plt(x.from) {
                 starts.push(at);
             }
         }
+    }
+    if !forward.is_empty() {
+        for s in img.symbols.iter().filter(|s| s.is_func) {
+            for (at, _) in forward.iter().filter(|f| *f.1 == s.addr) {
+                a.thunks.insert(*at, s.name.clone());
+            }
+        }
+        for x in to.iter_mut().filter(|x| matches!(x.kind, XKind::Call | XKind::Jump)) {
+            x.to = forward.get(&x.to).copied().unwrap_or(x.to);
+        }
+        to.par_sort_unstable();
     }
     for (at, name) in &img.stubs {
         a.thunks.insert(*at, name.clone());
@@ -426,11 +469,8 @@ fn sweep(img: &Image, a: &mut Analysis) {
             if !known.contains_key(addr)
                 && let Some(b) = img.bytes(*addr, (end - addr) as usize)
             {
-                let pad = b.iter().rev().take_while(|b| matches!(b, 0xcc | 0x90 | 0)).count();
-                end = (end - pad as u64).max(addr + 1);
-                if img.arch == Arch::Arm64 {
-                    end = end.next_multiple_of(4);
-                }
+                let keep = if img.arch == Arch::Arm64 { 4 } else { 1 };
+                end = (end - padding(img.arch, b) as u64).max(addr + keep);
             }
             Function { addr: *addr, end }
         })
@@ -452,6 +492,55 @@ fn plt_entry(img: &Image, at: u64) -> u64 {
     }
     let bti = img.bytes(at - 8, 4) == Some(&0xd503_245f_u32.to_le_bytes());
     if bti { at - 8 } else { at - 4 }
+}
+
+/// Bytes at the end of `b` that only fill the space before the next function.
+fn padding(arch: Arch, b: &[u8]) -> usize {
+    if arch == Arch::Arm64 {
+        let fill = |w: &&[u8]| matches!(w, [0, 0, 0, 0] | [0x1f, 0x20, 0x03, 0xd5]);
+        return b.len() % 4 + b[..b.len() & !3].rchunks(4).take_while(fill).count() * 4;
+    }
+    /// The long NOPs that assemblers use, longest first.
+    const NOPS: &[&[u8]] = &[
+        b"\x0f\x1f\x84\0\0\0\0\0",
+        b"\x0f\x1f\x80\0\0\0\0",
+        b"\x0f\x1f\x44\0\0",
+        b"\x0f\x1f\x40\0",
+        b"\x0f\x1f\0",
+        b"\x90",
+        b"\xcc",
+    ];
+    let mut d = b;
+    loop {
+        let zeros = d.iter().rev().take_while(|b| **b == 0).count();
+        if let Some(n) = NOPS.iter().find(|n| d.ends_with(n)) {
+            d = &d[..d.len() - n.len()];
+            if **n != b"\xcc"[..] {
+                // `cs` and operand-size prefixes make them longer still.
+                d = d.strip_suffix(b"\x2e").unwrap_or(d);
+                let more = d.iter().rev().take_while(|b| **b == 0x66).count();
+                d = &d[..d.len() - more];
+            }
+        } else if zeros > 4 {
+            // Fewer can be the end of a jump: `e9 10 00 00 00`.
+            d = &d[..d.len() - zeros];
+        } else {
+            return b.len() - d.len();
+        }
+    }
+}
+
+/// Start of the arm64 import stub `adrp x16; ldr x16, [x16, …]; br x16` whose
+/// load is at `at`.
+fn stub(img: &Image, at: u64) -> Option<u64> {
+    if img.arch != Arch::Arm64 {
+        return None;
+    }
+    let word = |va: u64| Some(u32::from_le_bytes(img.bytes(va, 4)?.try_into().ok()?));
+    let reg = word(at)? & 31;
+    let jumps = word(at + 4)? == 0xd61f_0000 | reg << 5;
+    let page = word(at.checked_sub(4)?)?;
+    (jumps && page & 0x9f00_0000 == 0x9000_0000 && page & 31 == word(at)? >> 5 & 31).then(|| at - 4)
 }
 
 /// `push ebp; mov ebp, esp` and `endbr64` after padding, for images without
@@ -728,4 +817,26 @@ pub fn capabilities(img: &Image) -> Vec<(&'static str, Vec<String>)> {
             (!hits.is_empty()).then_some((*cap, hits))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padding_is_not_code() {
+        let x = |b: &[u8]| padding(Arch::X64, b);
+        assert_eq!(x(b"\xc3\xcc\xcc\xcc"), 3);
+        assert_eq!(x(b"\xc3\x0f\x1f\x40\0"), 4);
+        assert_eq!(x(b"\xc3\x66\x66\x2e\x0f\x1f\x84\0\0\0\0\0\x90"), 12);
+        assert_eq!(x(&[&b"\xc3"[..], &[0; 40]].concat()), 40);
+        assert_eq!(x(b"\xc3\x66\x90"), 2);
+        assert_eq!(x(b"\xe9\x10\0\0\0"), 0, "the end of a jump");
+        assert_eq!(x(b"\xe9\x10\0\0\0\x0f\x1f\0"), 3);
+        let ret = 0xd65f_03c0_u32.to_le_bytes();
+        let nop = 0xd503_201f_u32.to_le_bytes();
+        assert_eq!(padding(Arch::Arm64, &[ret, nop, [0; 4]].concat()), 8);
+        assert_eq!(padding(Arch::Arm64, &ret), 0);
+        assert_eq!(padding(Arch::X64, b""), 0);
+    }
 }

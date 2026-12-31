@@ -38,7 +38,7 @@ async fn main() -> anyhow::Result<()> {
     let mut app = App::new(cfg, State::default(), tools, shared, cmd, tx);
     app.connect(get("--provider").as_deref(), get("--model").as_deref());
     if let Some(p) = get("--open") {
-        app.open(p.split(';').map(Into::into).collect(), None);
+        app.open(p.split(';').map(Into::into).collect());
     }
     if let Some(id) = get("--session") {
         let (m, v) = riven::session::load(&id)?;

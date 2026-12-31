@@ -44,6 +44,8 @@ pub enum Block {
 pub struct Item {
     pub block: Block,
     pub open: bool,
+    /// Part of a reply that is still arriving and could be taken back.
+    draft: bool,
     cache: Option<(usize, &'static str, Vec<Line<'static>>)>,
 }
 
@@ -63,7 +65,7 @@ const MAX_LINES: usize = 400;
 
 impl Transcript {
     pub fn push(&mut self, block: Block) {
-        self.items.push(Item { block, open: false, cache: None });
+        self.items.push(Item { block, open: false, draft: false, cache: None });
     }
 
     pub fn clear(&mut self) {
@@ -77,6 +79,7 @@ impl Transcript {
             *cache = None;
         } else if !s.trim().is_empty() {
             self.push(Block::Text { text: s.trim_start().into(), live: true });
+            self.items.last_mut().unwrap().draft = true;
         }
     }
 
@@ -86,6 +89,7 @@ impl Transcript {
             *cache = None;
         } else if !s.trim().is_empty() {
             self.push(Block::Thought { text: s.trim_start().into(), live: true, started: Instant::now(), took: Duration::ZERO });
+            self.items.last_mut().unwrap().draft = true;
         }
     }
 
@@ -106,6 +110,17 @@ impl Transcript {
             *live = false;
             *cache = None;
         }
+    }
+
+    /// The reply arrived whole, or this is all there will be of it.
+    pub fn keep(&mut self) {
+        self.settle();
+        self.items.iter_mut().rev().take(50).for_each(|i| i.draft = false);
+    }
+
+    /// Take back a reply that broke off.
+    pub fn discard(&mut self) {
+        self.items.retain(|i| !i.draft);
     }
 
     /// Attach what a finished call produced besides its text.

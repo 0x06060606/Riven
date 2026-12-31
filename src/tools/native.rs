@@ -297,13 +297,18 @@ fn find_binaries(ws: &Workspace, pattern: &str) -> Result<Output> {
 /// Most files one call may open; a folder can be added for more.
 const MAX_ADD: usize = 100;
 
-fn add_to_workspace(ws: &Workspace, args: &Value) -> Result<Output> {
-    use rayon::prelude::*;
-    let want: Vec<String> = match &args["paths"] {
+/// The paths an `add_to_workspace` call names.
+pub fn wanted(args: &Value) -> Vec<String> {
+    match &args["paths"] {
         Value::Array(v) => v.iter().filter_map(|p| p.as_str().map(String::from)).collect(),
         Value::String(s) => vec![s.clone()],
         _ => vec![],
-    };
+    }
+}
+
+fn add_to_workspace(ws: &Workspace, args: &Value) -> Result<Output> {
+    use rayon::prelude::*;
+    let want = wanted(args);
     if want.is_empty() {
         bail!("missing argument `paths`");
     }
@@ -481,7 +486,8 @@ fn mark_rewritten(ws: &Workspace, b: &Binary, a: Args) -> Result<Output> {
     let f = b.function_at(va).ok_or_else(|| anyhow!("{va:#x} is not inside a known function"))?;
     let path = a.str("path")?;
     let file = path.rsplit_once(':').filter(|x| x.1.parse::<u32>().is_ok()).map_or(path.as_str(), |x| x.0);
-    if !ws.resolve(file).is_file() {
+    let full = ws.resolve(file);
+    if crate::workspace::is_remote(&full) && !ws.may_read(&full) || !full.is_file() {
         bail!("{file} does not exist in the project");
     }
     let status =
@@ -974,15 +980,27 @@ fn search_bytes(b: &Binary, a: Args) -> Result<Output> {
 }
 
 fn hex_bytes(s: &str) -> Result<Vec<u8>> {
-    let h: String = s.replace("0x", "").replace("\\x", "").chars().filter(|c| !c.is_whitespace() && *c != ',').collect();
-    let h = if h.len() % 2 == 1 { format!("0{h}") } else { h };
-    if !h.is_ascii() {
-        bail!("`{s}` is not hex");
+    let mut out = vec![];
+    for t in s.replace("0x", " ").replace("0X", " ").replace("\\x", " ").split([' ', '\t', '\r', '\n', ',']) {
+        if !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("`{s}` is not hex");
+        }
+        // A digit too many or too few would shift every byte after it.
+        if t.len() > 1 && t.len() % 2 == 1 {
+            bail!("`{t}` has an odd number of hex digits; write two for each byte");
+        }
+        out.extend(t.as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap()));
     }
-    h.as_bytes()
-        .chunks(2)
-        .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).map_err(|_| anyhow!("`{s}` is not hex")))
-        .collect()
+    Ok(out)
+}
+
+/// Bytes given as hex text. A bare JSON number is refused: whether 90 means
+/// 0x90 or 0x5a is anyone's guess, and a wrong guess goes unnoticed.
+fn hex_arg(a: &Args, k: &str) -> Result<Vec<u8>> {
+    if a.0[k].is_number() {
+        bail!("`{k}` must be hex in a string, such as \"90 90\", not a number");
+    }
+    hex_bytes(&a.str(k)?)
 }
 
 fn base64(d: &[u8]) -> Result<Vec<u8>> {
@@ -1048,7 +1066,10 @@ pub fn transform(mut d: Vec<u8>, steps: &[Value]) -> Result<(Vec<u8>, String)> {
                 Some(t) => t.as_bytes().to_vec(),
                 None => hex_bytes(s).context("key (use `text:` for a text key)")?,
             },
-            Value::Number(n) => vec![n.as_u64().unwrap_or(0) as u8],
+            Value::Number(n) => {
+                let byte = n.as_u64().and_then(|n| u8::try_from(n).ok());
+                vec![byte.ok_or_else(|| anyhow!("a key of more than one byte must be hex in a string, such as \"12 34\""))?]
+            }
             _ => vec![],
         };
         let keyed = |d: &mut Vec<u8>, f: fn(u8, u8) -> u8| -> Result<()> {
@@ -1112,8 +1133,8 @@ pub fn transform(mut d: Vec<u8>, steps: &[Value]) -> Result<(Vec<u8>, String)> {
 
 fn decode(b: Option<&Binary>, a: Args) -> Result<Output> {
     let mut out = Output::text("");
-    let input = if let Some(h) = a.opt("hex") {
-        hex_bytes(&h)?
+    let input = if a.opt("hex").is_some() {
+        hex_arg(&a, "hex")?
     } else if let Some(t) = a.opt("text") {
         t.into_bytes()
     } else {
@@ -1201,7 +1222,7 @@ fn patch_bytes(ws: &Workspace, b: &Binary, a: Args) -> Result<Output> {
     for p in a.0["patches"].as_array().filter(|p| !p.is_empty()).ok_or_else(|| anyhow!("`patches` is empty"))? {
         let p = Args(p);
         let va = b.resolve(&p.str("target")?)?;
-        let new = hex_bytes(&p.str("bytes")?)?;
+        let new = hex_arg(&p, "bytes")?;
         let off = b.img.va_to_off(va).ok_or_else(|| anyhow!("no file-backed bytes at {va:#x}"))?;
         let room = b.img.bytes(va, new.len()).map_or(0, <[u8]>::len);
         if room < new.len() {
@@ -1262,5 +1283,18 @@ mod tests {
         let z = miniz_oxide::deflate::compress_to_vec_zlib(b"zzz", 6);
         assert_eq!(go(&z, json!([{"op": "inflate"}])), b"zzz");
         assert!(transform(vec![1], &[json!({"op": "xor"})]).is_err());
+        assert_eq!(go(b"a", json!([{"op": "xor", "key": 65}])), [b'a' ^ 65]);
+        assert!(transform(vec![1], &[json!({"op": "xor", "key": 0x1234})]).is_err());
+    }
+
+    #[test]
+    fn hex_is_never_guessed() {
+        for s in ["de ad be ef", "0xde, 0xad,0xbe 0xef", "deadbeef", r"\xde\xad\xbe\xef", "0xDEADBEEF"] {
+            assert_eq!(hex_bytes(s).unwrap(), [0xde, 0xad, 0xbe, 0xef], "{s}");
+        }
+        assert_eq!(hex_bytes("0x5 0x41").unwrap(), [5, 0x41]);
+        assert!(hex_bytes("abc").is_err() && hex_bytes("zz").is_err() && hex_bytes("+1").is_err());
+        assert!(hex_arg(&Args(&json!({"bytes": 90})), "bytes").is_err());
+        assert_eq!(hex_arg(&Args(&json!({"bytes": "90"})), "bytes").unwrap(), [0x90]);
     }
 }

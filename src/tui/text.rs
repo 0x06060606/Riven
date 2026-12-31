@@ -27,6 +27,21 @@ pub fn clean(s: &str) -> String {
     o
 }
 
+/// Make text safe to print on a terminal, where control codes could retitle the
+/// window, write to the clipboard or hide output. Unlike [`clean`], this keeps
+/// tabs and joined emoji, because the output may be saved.
+pub fn plain(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '\r')
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            '\u{0}'..='\u{1f}' => char::from_u32(0x2400 + c as u32).unwrap_or('·'),
+            '\u{7f}'..='\u{9f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '·',
+            _ => c,
+        })
+        .collect()
+}
+
 /// Cut to `max` columns, marking the cut.
 pub fn fit(s: &str, max: usize) -> String {
     if width(s) <= max {
@@ -260,6 +275,7 @@ mod tests {
     #[test]
     fn hostile_text_is_defused() {
         assert_eq!(clean("a\x1b[31mb\u{202e}c"), "a␛[31mb·c");
+        assert_eq!(super::plain("a\x1b]0;x\x07\u{9b}2J\u{202e}\tb\r\n👩‍👧"), "a␛]0;x␇·2J·\tb\n👩‍👧");
     }
 
     #[test]

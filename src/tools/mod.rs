@@ -7,9 +7,10 @@ pub mod system;
 use crate::llm::ToolDef;
 use crate::mcp::Hub;
 pub use crate::workspace::Workspace;
+use crate::workspace::is_remote;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -74,6 +75,12 @@ impl Args<'_> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Risk {
     Safe,
+    /// Reads something the analyst did not open. What is read goes to the
+    /// provider, and a network path also contacts another computer.
+    Read {
+        what: String,
+        scope: String,
+    },
     /// Runs code or changes files.
     Act {
         /// What the user is agreeing to.
@@ -116,6 +123,32 @@ impl Tools {
         let act = |what: String| Risk::Act { scope: format!("{name}: {what}"), what, edit: false };
         match name {
             "run_command" => act(a.opt("command").unwrap_or_default()),
+            "read_file" | "list_dir" => match a.opt("path").map(|p| self.ws.resolve(&p)) {
+                Some(p) if !self.ws.may_read(&p) => read_risk(&[p], name == "list_dir"),
+                _ => Risk::Safe,
+            },
+            "open_target" => self.open_risk(&[a.opt("path").unwrap_or_default()]),
+            // This one only tells whether a file is there.
+            "find_binaries" => match self.ws.opens_outside(&a.opt("pattern").unwrap_or_default()) {
+                Some(p) if is_remote(&p) => read_risk(&[p], false),
+                _ => Risk::Safe,
+            },
+            "add_to_workspace" => self.open_risk(&native::wanted(args)),
+            // Working out the change would already contact the other computer.
+            "write_file" | "edit_file" if is_remote(&self.ws.resolve(&a.opt("path").unwrap_or_default())) => {
+                let path = self.ws.resolve(&a.opt("path").unwrap_or_default());
+                let text = |k: &str, sign: &str| -> String {
+                    args[k].as_str().unwrap_or_default().lines().map(|l| format!("{sign}{l}\n")).collect()
+                };
+                let what = format!(
+                    "{}\nON ANOTHER COMPUTER OR A DEVICE\n{}{}{}",
+                    path.display(),
+                    text("old", "-"),
+                    text("new", "+"),
+                    text("content", "+")
+                );
+                Risk::Act { scope: format!("write {}", path.display()), what, edit: false }
+            }
             "write_file" | "edit_file" => match code::plan(&self.ws, name, args) {
                 Ok(e) => {
                     let edit = self.ws.is_project_file(&e.path);
@@ -137,18 +170,26 @@ impl Tools {
         }
     }
 
+    fn open_risk(&self, names: &[String]) -> Risk {
+        let out: Vec<PathBuf> = names.iter().filter_map(|n| self.ws.opens_outside(n)).collect();
+        if out.is_empty() { Risk::Safe } else { read_risk(&out, false) }
+    }
+
     /// Run one call. Never fails: problems are reported to the model as text.
     pub async fn run(&self, name: &str, args: Value, cancel: &CancellationToken) -> Output {
-        let r = if native::has(name) {
-            let (ws, name) = (self.ws.clone(), name.to_string());
+        let r = if native::has(name) || code::has(name) {
+            let (ws, tool) = (self.ws.clone(), name.to_string());
             // A panic on a hostile file must not take the session down.
-            tokio::task::spawn_blocking(move || native::run(&ws, &name, &args))
-                .await
-                .unwrap_or_else(|e| Err(anyhow!("internal error: {}", panic_text(e))))
-        } else if code::has(name) {
-            let (ws, name) = (self.ws.clone(), name.to_string());
-            let job = tokio::task::spawn_blocking(move || code::run(&ws, &name, &args));
-            job.await.unwrap_or_else(|e| Err(anyhow!("internal error: {}", panic_text(e))))
+            let mut job = tokio::task::spawn_blocking(move || {
+                if native::has(&tool) { native::run(&ws, &tool, &args) } else { code::run(&ws, &tool, &args) }
+            });
+            // What writes something is quick, and has to report what it did.
+            let writes = code::is_edit(name) || matches!(name, "annotate" | "record_finding" | "mark_rewritten" | "patch_bytes");
+            tokio::select! {
+                biased;
+                r = &mut job => r.unwrap_or_else(|e| Err(anyhow!("internal error: {}", panic_text(e)))),
+                _ = cancel.cancelled(), if !writes => Err(anyhow!("cancelled by the user; files being opened may still appear in the workspace")),
+            }
         } else if system::has(name) {
             system::run(&self.ws.project(), name, &args, cancel).await
         } else if self.mcp.has(name) {
@@ -158,6 +199,22 @@ impl Tools {
         };
         r.unwrap_or_else(|e| Output::error(format!("error: {e:#}")))
     }
+}
+
+/// Ask to read these places. "Always" covers the folder each of them is in.
+fn read_risk(paths: &[PathBuf], listing: bool) -> Risk {
+    let folder = |p: &PathBuf| {
+        let whole = listing || is_remote(p) || p.is_dir();
+        if whole { p.clone() } else { p.parent().map_or_else(|| p.clone(), Path::to_path_buf) }
+    };
+    let mut scope: Vec<String> = paths.iter().map(|p| folder(p).display().to_string()).collect();
+    scope.sort();
+    scope.dedup();
+    let line = |p: &PathBuf| {
+        let why = if is_remote(p) { "on another computer or a device" } else { "outside what you opened, or hidden" };
+        format!("{}  ({why})", p.display())
+    };
+    Risk::Read { what: paths.iter().map(line).collect::<Vec<_>>().join("\n"), scope: format!("read in {}", scope.join(", ")) }
 }
 
 fn panic_text(e: tokio::task::JoinError) -> String {
@@ -219,6 +276,26 @@ mod tests {
         let v = json!({"n": "0x10", "addr": 4096});
         assert_eq!(Args(&v).num("n", 0), 16);
         assert_eq!(Args(&v).str("addr").unwrap(), "0x1000");
+    }
+
+    #[tokio::test]
+    async fn a_running_tool_can_be_interrupted() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(d.path().into());
+        let f = d.path().join("big.bin");
+        // Large enough that hashing and searching it takes a while.
+        std::fs::write(&f, "abcdefgh ".repeat(4 << 20)).unwrap();
+        let t = Arc::new(Tools { ws: Arc::new(ws), mcp: Hub::start(&Default::default(), Default::default()) });
+        let cancel = CancellationToken::new();
+        let (t2, c2) = (t.clone(), cancel.clone());
+        let job = tokio::spawn(async move { t2.run("open_target", json!({"path": f}), &c2).await });
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        cancel.cancel();
+        let o = tokio::time::timeout(std::time::Duration::from_millis(500), job).await.expect("still waiting").unwrap();
+        assert!(!o.ok && o.text.contains("cancelled"), "{}", o.text);
+        // A change that was asked for is still reported as what it is.
+        let o = t.run("write_file", json!({"path": d.path().join("a.txt"), "content": "x"}), &cancel).await;
+        assert!(o.ok, "{}", o.text);
     }
 
     #[test]

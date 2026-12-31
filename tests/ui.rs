@@ -111,6 +111,20 @@ async fn every_state_at_every_size() {
 }
 
 #[tokio::test]
+async fn approval_cards_say_what_is_being_allowed() {
+    for (name, scope, want) in [
+        ("rea__uninstall_adb_package", "rea__uninstall_adb_package", "Let rea run uninstall_adb_package?"),
+        ("read_file", "read in /home/me/.ssh", "Read outside the workspace?"),
+    ] {
+        let mut a = app().await;
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        a.on(Ui::Agent(Event::Approve { name: name.into(), what: "{}".into(), scope: scope.into(), reply: tx }));
+        let s = frame(&mut a, 160, 40);
+        assert!(s.contains(want), "{s}");
+    }
+}
+
+#[tokio::test]
 async fn control_characters_never_reach_the_screen() {
     let mut a = app().await;
     a.on(Ui::Agent(Event::Text(HOSTILE.into())));
@@ -234,6 +248,43 @@ async fn goals_are_set_shown_and_cleared() {
     assert!(frame(&mut a, 140, 40).contains("paused, /goal resume"));
     a.command("goal", "clear");
     assert!(!frame(&mut a, 140, 40).contains("◎ find the"));
+}
+
+#[tokio::test]
+async fn the_context_size_follows_the_model() {
+    use riven::config::Provider;
+    use riven::llm::ModelInfo;
+    let mut a = app().await;
+    // Nothing listens there, like a proxy that does not report sizes.
+    let p = |context| Provider { base_url: "http://127.0.0.1:9/v1".into(), context, ..Default::default() };
+    a.cfg.providers.insert("proxy".into(), p(None));
+    a.cfg.providers.insert("fixed".into(), p(Some(64_000)));
+    let shown = |a: &mut App, want: &str| {
+        let used = Event::Usage { total: Default::default(), context: 1000, window: 5 };
+        a.on(Ui::Agent(used)); // from before the switch, so its window is old
+        let s = frame(a, 160, 40);
+        assert!(s.contains(&format!("% of {want}")), "{want}: {s}");
+    };
+    a.connect(Some("proxy"), Some("claude-opus-5-6"));
+    shown(&mut a, "1.0M");
+    a.command("model", "claude-haiku-4-5");
+    shown(&mut a, "144k");
+    a.command("model", "home-made");
+    shown(&mut a, "128k");
+    // What the provider says counts more, also when it comes late.
+    a.on(Ui::Models("proxy".into(), Ok(vec![ModelInfo { id: "home-made".into(), context: Some(32_000) }])));
+    shown(&mut a, "32.0k");
+    a.command("context", "50k");
+    shown(&mut a, "50.0k");
+    a.command("model", "claude-opus-5-6");
+    shown(&mut a, "1.0M");
+    a.command("model", "home-made");
+    shown(&mut a, "50.0k");
+    a.command("context", "nonsense");
+    a.command("context", "auto");
+    shown(&mut a, "32.0k");
+    a.connect(Some("fixed"), Some("claude-opus-5-6"));
+    shown(&mut a, "64.0k");
 }
 
 #[tokio::test]

@@ -41,7 +41,6 @@ pub enum Ui {
     /// The project's text files.
     Listing(Vec<(PathBuf, u64)>),
     Models(String, Result<Vec<ModelInfo>, String>),
-    Window(Arc<Client>, usize),
     /// Local model servers that answered.
     Local(Vec<String>),
     Engines,
@@ -55,13 +54,14 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("undo", "", "Take back the file changes of the last turn"),
     ("model", "[id]", "Choose a model"),
     ("provider", "[id]", "Choose a provider"),
+    ("context", "[tokens | auto]", "Show or set how much the model can hold, such as 200k or 1M"),
     ("key", "", "Set the API key for the current provider"),
     ("new", "", "Start a new conversation"),
     ("sessions", "", "Resume an earlier conversation"),
     ("compact", "", "Summarise the conversation to free up context"),
     ("approval", "[ask|edits|readonly|unrestricted]", "Choose what may run without asking"),
     ("goto", "<address or name>", "Show a place in the inspector"),
-    ("engines", "", "Show connected engines"),
+    ("engines", "[restart]", "Show connected engines, or start the failed ones again"),
     ("theme", "[name]", "Change colours"),
     ("export", "[path]", "Save the conversation and findings as Markdown"),
     ("panel", "", "Show or hide the inspector"),
@@ -288,8 +288,14 @@ impl App {
 
     // ---- target ------------------------------------------------------------
 
+    /// Open what the analyst named, which also lets the agent read around it.
+    pub fn open(&mut self, paths: Vec<PathBuf>) {
+        paths.iter().for_each(|p| self.tools.ws.trust(&self.cwd.join(p)));
+        self.load(paths, None);
+    }
+
     /// Open files and folders. `target` becomes the current one afterwards.
-    pub fn open(&mut self, paths: Vec<PathBuf>, target: Option<PathBuf>) {
+    fn load(&mut self, paths: Vec<PathBuf>, target: Option<PathBuf>) {
         let paths: Vec<PathBuf> = paths.iter().map(|p| self.cwd.join(p)).collect();
         let name = |p: &PathBuf| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
         self.opening = paths.first().map(name);
@@ -301,7 +307,8 @@ impl App {
             for p in &paths {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if p.is_dir() {
-                        return match ws.add_folder(p, true)? {
+                        // Only a folder the analyst opened becomes the project.
+                        return match ws.add_folder(p, ws.is_trusted(p))? {
                             0 => anyhow::bail!("no binaries found in {}; it is the project folder now", p.display()),
                             _ => Ok(()),
                         };
@@ -453,20 +460,54 @@ impl App {
             Ok(c) => Arc::new(c),
             Err(e) => return self.fail(e.to_string()),
         };
-        let known = cl.provider.context.or_else(|| self.models.iter().find(|m| m.id == model).and_then(|m| m.context));
-        self.window = known.unwrap_or(crate::agent::DEFAULT_CONTEXT);
-        let _ = self.cmd.send(Cmd::Client(cl.clone(), self.window));
-        self.client = Some(cl.clone());
+        self.client = Some(cl);
+        self.switch();
         self.state.provider = Some(id);
         self.state.model = Some(model.into());
         self.remember();
-        if known.is_none() {
-            let tx = self.tx.clone();
-            tokio::spawn(async move {
-                let n = crate::window(&cl).await;
-                let _ = tx.send(Ui::Window(cl, n));
-            });
+    }
+
+    /// The context window of the chosen model, and how that is known.
+    fn find_window(&self, c: &Client) -> (usize, &'static str) {
+        let listed = || self.models.iter().find(|m| m.id == c.model).and_then(|m| m.context);
+        if let Some(n) = self.state.context(&c.provider_id, &c.model) {
+            (n, "set with /context")
+        } else if let Some(n) = c.provider.context {
+            (n, "from config.toml")
+        } else if let Some(n) = listed() {
+            (n, "reported by the provider")
+        } else if let Some(n) = crate::known_window(&c.model) {
+            (n, "the usual size of this model; the provider reports none")
+        } else {
+            (crate::agent::DEFAULT_CONTEXT, "a guess; the provider reports none")
         }
+    }
+
+    /// Hand the chosen client to the agent, also in the middle of a turn.
+    fn switch(&mut self) {
+        let Some(c) = self.client.clone() else { return };
+        self.window = self.find_window(&c).0;
+        *self.shared.choice.lock().unwrap() = Some((c.clone(), self.window));
+        let _ = self.cmd.send(Cmd::Client(c, self.window));
+    }
+
+    fn set_context(&mut self, args: &str) {
+        let Some(c) = self.client.clone() else { return self.toast("choose a model first") };
+        let key = format!("{} {}", c.provider_id, c.model);
+        match args {
+            "" => {}
+            "auto" => drop(self.state.contexts.remove(&key)),
+            s => match tokens(s) {
+                Some(n) => drop(self.state.contexts.insert(key, n)),
+                None => return self.toast("give a number of tokens, such as 200k or 1M, or auto"),
+            },
+        }
+        if !args.is_empty() {
+            self.remember();
+            self.switch();
+        }
+        let (n, why) = self.find_window(&c);
+        self.say(format!("{} holds {} tokens: {why}", c.model, count(n as u64)));
     }
 
     pub fn remember(&mut self) {
@@ -531,7 +572,11 @@ impl App {
             .iter()
             .map(|m| Item {
                 label: m.id.clone(),
-                detail: m.context.map(|n| format!("{} context", count(n as u64))).unwrap_or_default(),
+                detail: m
+                    .context
+                    .or_else(|| crate::known_window(&m.id))
+                    .map(|n| format!("{} context", count(n as u64)))
+                    .unwrap_or_default(),
                 act: Act::Model(m.id.clone()),
             })
             .collect()
@@ -606,7 +651,8 @@ impl App {
             self.say(format!("{} is no longer there", p.display()));
         }
         if !here.is_empty() {
-            self.open(here, meta.target.clone().filter(|t| t.exists()));
+            meta.trusted.iter().for_each(|p| self.tools.ws.trust(p));
+            self.load(here, meta.target.clone().filter(|t| t.exists()));
         }
         self.list_files();
         if let Some(g) = meta.goal.as_ref().filter(|g| g.status != GoalStatus::Done) {
@@ -642,7 +688,7 @@ impl App {
             let v = self.paths(&raw);
             if v.iter().all(|p| p.is_absolute() && p.exists()) {
                 self.input.take();
-                return self.open(v, None);
+                return self.open(v);
             }
         }
         if self.client.is_none() {
@@ -732,7 +778,7 @@ impl App {
     pub fn command(&mut self, name: &str, args: &str) {
         match name {
             "open" if args.is_empty() => self.input.set("/open "),
-            "open" => self.open(self.paths(args), None),
+            "open" => self.open(self.paths(args)),
             "files" => {
                 self.panel = true;
                 self.insp.tab = Tab::Files;
@@ -751,6 +797,7 @@ impl App {
                 }
             }
             "goal" => self.goal(args),
+            "context" => self.set_context(args),
             "undo" if self.work.is_some() => self.toast("wait for the current turn, or press Esc to stop it"),
             "undo" => {
                 match self.tools.ws.undo() {
@@ -818,6 +865,10 @@ impl App {
                 },
                 None => self.toast("no target is open"),
             },
+            "engines" if args == "restart" => {
+                let v = self.tools.mcp.restart();
+                self.say(if v.is_empty() { "every engine is running".into() } else { format!("starting {}", v.join(", ")) });
+            }
             "engines" => {
                 let mut s = String::from("built-in: PE, ELF and Mach-O on x86, x64 and arm64");
                 for (n, st) in self.tools.mcp.status() {
@@ -1038,6 +1089,10 @@ impl App {
                 match r {
                     Ok(m) => {
                         self.models = m;
+                        // The list can arrive after the model was chosen.
+                        if self.client.as_ref().is_some_and(|c| self.find_window(c).0 != self.window) {
+                            self.switch();
+                        }
                         let items = self.model_items();
                         if let Some(p) = self.picker.as_mut().filter(|_| picking) {
                             p.items = items;
@@ -1054,12 +1109,6 @@ impl App {
                 }
             }
             Ui::Models(..) => {}
-            Ui::Window(cl, n) => {
-                if self.client.as_ref().is_some_and(|x| Arc::ptr_eq(x, &cl)) && n != self.window {
-                    self.window = n;
-                    let _ = self.cmd.send(Cmd::Client(cl, n));
-                }
-            }
             Ui::Local(v) => {
                 self.local = v;
                 if self.picker.as_ref().is_some_and(|p| p.title == "Provider" && p.query.is_empty()) {
@@ -1075,7 +1124,7 @@ impl App {
                     .filter_map(|(n, s)| if let Status::Failed(_) = s { Some(n) } else { None })
                     .collect();
                 if !failed.is_empty() {
-                    self.toast(format!("{} did not start; see /engines", failed.join(", ")));
+                    self.toast(format!("{} is not running; see /engines", failed.join(", ")));
                 }
             }
         }
@@ -1115,8 +1164,15 @@ impl App {
                     format!("calling {name}")
                 });
             }
+            Event::Discard => {
+                self.talk.discard();
+                self.doing("waiting to ask again");
+                if let Some(w) = &mut self.work {
+                    (w.streamed, w.first) = (0, None);
+                }
+            }
             Event::MessageEnd => {
-                self.talk.settle();
+                self.talk.keep();
                 if let Some(w) = &mut self.work {
                     (w.streamed, w.first) = (0, None);
                 }
@@ -1185,7 +1241,14 @@ impl App {
                 self.approvals.push_back(Approval::new(name, what, scope, reply));
                 self.bell |= !self.focused;
             }
-            Event::Usage { total, context } => (self.usage, self.context) = (total, context),
+            Event::Usage { total, context, window } => {
+                (self.usage, self.context) = (total, context);
+                // The agent can learn a lower limit, but a switch it has not
+                // taken up yet is newer than what it says.
+                if self.shared.choice.lock().unwrap().is_none() {
+                    self.window = window;
+                }
+            }
             Event::Notice(s) => {
                 self.talk.settle();
                 self.say(s);
@@ -1203,7 +1266,7 @@ impl App {
                 GoalStatus::Paused | GoalStatus::Active => {}
             },
             Event::TurnEnd { error, cancelled } => {
-                self.talk.settle();
+                self.talk.keep();
                 self.approvals.clear();
                 let long = self.work.take().is_some_and(|w| w.since.elapsed().as_secs() > 5);
                 self.bell |= long && !self.focused;
@@ -1604,7 +1667,7 @@ impl App {
                         self.insp.tab = Tab::Map;
                         self.tools.ws.target(b);
                     }
-                    None => self.open(vec![p], None),
+                    None => self.load(vec![p], None),
                 }
             }
             files::Ask::Remove(p) => {
@@ -2217,6 +2280,18 @@ fn word_at(l: &Line, col: usize) -> Option<String> {
         at += w;
     }
     hit.then(|| word.trim_matches(':').to_string())
+}
+
+/// `200000`, `200k` or `1M`.
+fn tokens(s: &str) -> Option<usize> {
+    let s = s.trim().to_lowercase().replace([',', '_'], "");
+    let (n, unit) = match (s.strip_suffix('k'), s.strip_suffix('m')) {
+        (Some(n), _) => (n, 1e3),
+        (_, Some(n)) => (n, 1e6),
+        _ => (s.as_str(), 1.0),
+    };
+    let n = n.parse::<f64>().ok()? * unit;
+    (4096.0..=1e8).contains(&n).then_some(n as usize)
 }
 
 fn ago(s: i64) -> String {

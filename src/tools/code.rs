@@ -171,7 +171,8 @@ pub fn run(ws: &Workspace, name: &str, args: &Value) -> Result<Output> {
             let (mut o, mut n) = (String::new(), 0);
             for (f, _) in ws.project_files(20_000) {
                 let rel = f.to_string_lossy().replace('\\', "/");
-                if !rel.contains(&part) {
+                // Hidden files need approval, which only read_file asks for.
+                if !rel.contains(&part) || crate::workspace::hidden(&f) {
                     continue;
                 }
                 let Ok(d) = std::fs::read(ws.project().join(&f)) else { continue };

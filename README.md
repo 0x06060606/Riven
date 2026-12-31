@@ -55,7 +55,7 @@ riven C:\samples\game\bin          # a folder
 riven app.exe core.dll render.dll   # several files
 ```
 
-The agent also opens files by itself. If you give it only `game.exe` and the trail leads to `bin\win64\launcher.dll`, it finds that file on disk, adds it to the workspace and carries on, without asking. It looks in the program's own folder. It does not search your home folder, Downloads or Windows on its own, though it can open any file whose full path it knows.
+The agent also opens files by itself. If you give it only `game.exe` and the trail leads to `bin\win64\launcher.dll`, it finds that file on disk, adds it to the workspace and carries on, without asking. It looks in the program's own folder. It does not search your home folder, Downloads or Windows on its own, though it can open any program or library on this computer whose full path it knows. Reading anything else outside what you opened [needs your approval](#approval-modes).
 
 `/open` adds more at any time. The **Files** view lists the binaries and your code: Enter opens one, `/` filters, and Del removes a binary from the workspace without touching the file. In the Code view, Enter on an imported function continues in the file that implements it, and `b` comes back.
 
@@ -90,7 +90,7 @@ The agent turns the objective into a checklist, and its progress shows above the
 | `/goal pause`, `/goal resume` | Stop pursuing it, and go on |
 | `/goal clear` | Drop it |
 
-You can still send messages while it works. A goal pauses when you press Esc, when an error stops the turn, when the model stops three times in a row without getting on with it, and after 1,000 model calls (`goal_steps`). If the agent needs something only you can give, it says so and waits for your answer. The goal is saved with the session, and a reopened session waits for `/goal resume`.
+You can still send messages while it works. If the provider or your connection fails, a goal keeps trying for about an hour. It pauses when you press Esc, when any other error stops the turn, when the model stops three times in a row without getting on with it, and after 1,000 model calls (`goal_steps`). If the agent needs something only you can give, it says so and waits for your answer. The goal is saved with the session, and a reopened session waits for `/goal resume`.
 
 A goal does not change what needs approval. In `ask` mode Riven waits for you at every edit and command, so `edits` suits most goals better. Long goals can use a lot of tokens.
 
@@ -110,6 +110,8 @@ Switch with Shift+Tab or `/approval`, or start with `--allow-edits` or `--unrest
 > [!WARNING]
 > In unrestricted mode the model can run any command and change or delete any file your account can reach. Text hidden in a target can try to misuse that. Use it only with files you trust or in a virtual machine. Riven asks you to confirm it, and shows a red marker while it is on.
 
+Reading is free inside the project folder and whatever you opened. Anywhere else, for hidden files such as `.env`, and for network paths, Riven asks first in every mode except `unrestricted`. In `riven run`, which cannot ask, open the folder with `-t`.
+
 Files in hidden folders such as `.git`, and anything outside the project folder, are never covered by `edits`. The binaries under analysis are never overwritten in any mode by the file tools, but a command could still change them.
 
 ## Providers
@@ -126,6 +128,8 @@ Add any other endpoint:
 riven provider add work https://llm.example.com/v1 --key-env WORK_API_KEY --model some-model
 ```
 
+Riven compacts the conversation before it outgrows the model. If a provider does not report how much a model holds, as many proxies do not, Riven goes by the model's name, or assumes 128k. `/context` shows the size in use and why, and `/context 200k` sets it for that model.
+
 The model must support tool calling. With Ollama, raise the context length (`num_ctx`) to at least 32k, because its default can silently drop the start of a conversation.
 
 ## Engines
@@ -138,6 +142,8 @@ riven mcp add rea -- npx -y rea-agents mcp
 ```
 
 `{target_dir}`, `{target}`, `{cwd}` and `{data_dir}` are filled in when Riven starts. `riven mcp list` also shows servers you already use in Claude Code or Cursor, and `riven mcp import <name>` copies one.
+
+If an engine crashes, the next call to it starts it again. `/engines` shows the state of each one, and `/engines restart` starts those that failed.
 
 An engine with more than 32 tools, such as REA, is offered to the model through search instead of all at once, so it does not fill the context window.
 
@@ -207,4 +213,4 @@ cargo test
 cargo run --release --example shot -- out.svg --open app.exe
 ```
 
-The tests run the agent against a scripted provider and drive the real program in a pseudo-terminal. `shot` draws the interface to an SVG, which is how the pictures above were made.
+The tests run the agent against a scripted provider and drive the real program in a pseudo-terminal. The analysis engine is checked against small programs in `tests/samples`, built from one C file for each platform; `build.sh` there rebuilds them with LLVM. `shot` draws the interface to an SVG, which is how the pictures above were made.
