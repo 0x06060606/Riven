@@ -100,7 +100,7 @@ async fn every_state_at_every_size() {
     }
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     let what = "rm -rf x\n".repeat(80);
-    a.on(Ui::Agent(Event::Approve { name: "run_command".into(), what, scope: "s".into(), reply: tx }));
+    a.on(Ui::Agent(Event::Approve { who: None, name: "run_command".into(), what, scope: "s".into(), reply: tx }));
     for (w, h) in SIZES {
         frame(&mut a, w, h);
     }
@@ -118,7 +118,7 @@ async fn approval_cards_say_what_is_being_allowed() {
     ] {
         let mut a = app().await;
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        a.on(Ui::Agent(Event::Approve { name: name.into(), what: "{}".into(), scope: scope.into(), reply: tx }));
+        a.on(Ui::Agent(Event::Approve { who: None, name: name.into(), what: "{}".into(), scope: scope.into(), reply: tx }));
         let s = frame(&mut a, 160, 40);
         assert!(s.contains(want), "{s}");
     }
@@ -302,4 +302,37 @@ async fn a_resumed_session_keeps_the_chosen_project_folder() {
         a.resume(meta, vec![]);
         assert_eq!(a.tools.ws.has_project(), chosen);
     }
+}
+
+#[tokio::test]
+async fn a_swarm_shows_what_each_worker_does() {
+    use riven::swarm::{Status, Worker};
+    let mut a = app().await;
+    a.command("swarm", "");
+    assert_eq!(a.input.text, "/swarm ");
+    a.key(KeyEvent::from(KeyCode::Esc));
+    let args = json!({"brief": "name everything", "functions": {}});
+    a.on(Ui::Agent(Event::ToolStart { id: "s".into(), name: "swarm".into(), args }));
+    let w = |name: &str, status, doing: &str| Worker { name: name.into(), status, doing: doing.into(), calls: 3 };
+    let workers = vec![
+        w("batch 1", Status::Done, "named 12"),
+        w("batch 2", Status::Working, "function 0x1400"),
+        w(HOSTILE, Status::Stopped, HOSTILE),
+        w("batch 4", Status::Waiting, ""),
+    ];
+    a.on(Ui::Agent(Event::Swarm { id: "s".into(), workers }));
+    let s = frame(&mut a, 160, 40);
+    for want in ["name everything", "batch 1", "named 12", "function 0x1400", "1 waiting"] {
+        assert!(s.contains(want), "{want}: {s}");
+    }
+    for (w, h) in SIZES {
+        assert!(!frame(&mut a, w, h).chars().any(|c| c.is_control()));
+    }
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let who = Some("batch 2".to_string());
+    a.on(Ui::Agent(Event::Approve { who, name: "run_command".into(), what: "x".into(), scope: "s".into(), reply: tx }));
+    assert!(frame(&mut a, 160, 40).contains("Run this command?  (worker batch 2)"));
+    let out = Output::text("2 of 4 workers finished");
+    a.on(Ui::Agent(Event::ToolEnd { id: "s".into(), out, took: Duration::from_secs(9) }));
+    assert!(frame(&mut a, 160, 40).contains("2 of 4 workers finished"));
 }

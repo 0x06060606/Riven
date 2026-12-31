@@ -4,9 +4,12 @@ use crate::config::{Approval, Config};
 use crate::goal::{self, Goal};
 use crate::llm::{Client, Delta, LlmError, Msg, Request, Stop, ToolDef, Usage, msg_tokens};
 use crate::session::{self, Meta};
+use crate::swarm::{self, Seat};
 use crate::tools::{Output, Risk, Tools, clip, parse_args};
-use serde_json::Value;
+use futures_util::StreamExt;
+use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -47,6 +50,8 @@ pub enum Event {
         took: Duration,
     },
     Approve {
+        /// The worker that asks, if it is not the lead.
+        who: Option<String>,
         name: String,
         what: String,
         scope: String,
@@ -59,6 +64,16 @@ pub enum Event {
         window: usize,
     },
     Notice(String),
+    /// Where the workers of the swarm started by call `id` stand.
+    Swarm {
+        id: String,
+        workers: Vec<swarm::Worker>,
+    },
+    /// A worker's tool finished.
+    Worked {
+        name: String,
+        out: Output,
+    },
     /// The goal changed: progress, or a new status.
     Goal(Goal),
     TurnEnd {
@@ -97,7 +112,17 @@ pub struct Agent {
     goal_steps: usize,
     max_output: usize,
     approval: Arc<RwLock<Approval>>,
-    allowed: HashSet<String>,
+    /// Shared with the workers of a swarm, like `asking`.
+    allowed: Arc<Mutex<HashSet<String>>>,
+    /// Held while the analyst decides, so that workers ask one at a time and
+    /// an answer of "always" counts for those that wait.
+    asking: Arc<tokio::sync::Mutex<()>>,
+    /// Agents a swarm runs at once.
+    workers: usize,
+    /// Set when this agent is a worker itself.
+    seat: Option<Seat>,
+    /// Tokens that workers used and `meta` does not include yet.
+    spent: Mutex<Usage>,
     /// Messages typed while a turn is running.
     inbox: Arc<Mutex<Vec<String>>>,
     saved: Arc<Mutex<String>>,
@@ -218,7 +243,11 @@ impl Agent {
             goal_steps: cfg.goal_steps.max(1),
             max_output: cfg.max_tool_output.max(1000),
             approval: approval.clone(),
-            allowed: HashSet::new(),
+            allowed: Arc::default(),
+            asking: Arc::default(),
+            workers: cfg.swarm_workers.min(swarm::MAX_TASKS),
+            seat: None,
+            spent: Mutex::default(),
             inbox: inbox.clone(),
             saved: saved.clone(),
             announced: None,
@@ -252,7 +281,7 @@ impl Agent {
                     self.announced = None;
                     *self.goal.lock().unwrap() = None;
                     self.goal_told = None;
-                    self.allowed.clear();
+                    self.allowed.lock().unwrap().clear();
                     self.usage();
                 }
                 Cmd::Load(meta, msgs) => {
@@ -300,7 +329,8 @@ impl Agent {
     }
 
     fn save(&mut self) {
-        if self.msgs.is_empty() {
+        // A worker lives only as long as the call that started it.
+        if self.msgs.is_empty() || self.seat.is_some() {
             return;
         }
         self.meta.updated = session::now();
@@ -449,10 +479,7 @@ impl Agent {
                     return Ok(());
                 }
             }
-            let mut defs = self.tools.defs();
-            if self.goal_active() {
-                defs.push(goal::def());
-            }
+            let defs = self.defs();
             let reply = match self.ask(&client, &self.msgs, &defs, cancel, true).await {
                 Err(LlmError::ContextOverflow(e)) if !overflowed => {
                     overflowed = true;
@@ -486,11 +513,7 @@ impl Agent {
                 g.steps += 1;
             }
             if let Some(u) = reply.usage {
-                let t = &mut self.meta.usage;
-                t.input += u.input;
-                t.cached += u.cached;
-                t.output += u.output;
-                t.cost += u.cost;
+                self.meta.usage.add(u);
             }
             let calls = reply.msg.calls.clone();
             let empty = reply.msg.text.trim().is_empty() && calls.is_empty();
@@ -524,6 +547,8 @@ impl Agent {
                 idle = 0;
             }
             let mut results = self.run_calls(&calls, cancel).await;
+            let spent = std::mem::take(&mut *self.spent.lock().unwrap());
+            self.meta.usage.add(spent);
             for (c, out) in calls.iter().zip(&mut results) {
                 let key = format!("{} {}", c.name, c.args);
                 last_call = if last_call.0 == key { (key, last_call.1 + 1) } else { (key, 1) };
@@ -555,6 +580,8 @@ impl Agent {
         let max = match (self.goal_active(), partial) {
             (true, _) => GOAL_RETRIES,
             (false, true) => RETRIES,
+            // Several workers at once are more likely to meet a rate limit.
+            (false, false) if self.seat.is_some() => RETRIES,
             // The client has tried several times already.
             (false, false) => 0,
         };
@@ -618,7 +645,7 @@ impl Agent {
         while i < calls.len() {
             // Changing the target must not race with calls that read it.
             let alone = |c: &crate::llm::Call| {
-                matches!(c.name.as_str(), "open_target" | "add_to_workspace")
+                matches!(c.name.as_str(), "open_target" | "add_to_workspace" | swarm::TOOL)
                     || parse_args(&c.args).is_ok_and(|a| self.tools.risk(&c.name, &a) != Risk::Safe)
             };
             let mut n = 1;
@@ -664,14 +691,32 @@ impl Agent {
             if mode == Approval::Readonly && !read {
                 return denied("refused: Riven is in read-only mode, so nothing that runs code or changes files is allowed");
             }
-            let ask = mode != Approval::Unrestricted && !(mode == Approval::Edits && edit);
-            if ask && !self.allowed.contains(&scope) {
+            // Before the analyst is asked about something that cannot happen.
+            if let Err(e) = self.claim(c) {
+                return denied(&format!("error: {e}"));
+            }
+            let needed = || {
+                let mode = *self.approval.read().unwrap();
+                let ask = mode != Approval::Unrestricted && !(mode == Approval::Edits && edit);
+                ask && !self.allowed.lock().unwrap().contains(&scope)
+            };
+            let asking = self.asking.clone();
+            let turn = if needed() {
+                tokio::select! {
+                    g = asking.lock() => Some(g),
+                    _ = cancel.cancelled() => return denied("cancelled by the user"),
+                }
+            } else {
+                None
+            };
+            // The answer to another worker can have settled it meanwhile.
+            if turn.is_some() && needed() {
                 let (tx, rx) = oneshot::channel();
                 // Name the engine tool that will run, not the one that passes the call on.
                 let args = parse_args(&c.args).unwrap_or_default();
                 let inner = args["name"].as_str().filter(|_| c.name == "mcp_call");
                 let name = inner.unwrap_or(&c.name).to_string();
-                self.emit(Event::Approve { name, what, scope: scope.clone(), reply: tx });
+                self.emit(Event::Approve { who: None, name, what, scope: scope.clone(), reply: tx });
                 let d = tokio::select! {
                     d = rx => d.unwrap_or(Decision::No),
                     _ = cancel.cancelled() => Decision::No,
@@ -679,7 +724,7 @@ impl Agent {
                 match d {
                     Decision::Once => {}
                     Decision::Always => {
-                        self.allowed.insert(scope);
+                        self.allowed.lock().unwrap().insert(scope);
                     }
                     Decision::No => {
                         return denied(
@@ -701,7 +746,12 @@ impl Agent {
             _ if cancel.is_cancelled() => Output::error("cancelled by the user"),
             Err(e) => Output::error(format!("error: {e}")),
             Ok(a) if c.name == goal::TOOL => self.update_goal(&a),
+            Ok(a) if c.name == swarm::TOOL => self.swarm(&c.id, a, cancel).await,
             Ok(a) => {
+                let a = match self.seated(c, a) {
+                    Ok(a) => a,
+                    Err(e) => return self.refuse(c, &format!("error: {e}")),
+                };
                 let out = self.tools.run(&c.name, a, cancel).await;
                 if let Some(g) = self.goal.lock().unwrap().as_mut() {
                     g.worked();
@@ -709,7 +759,10 @@ impl Agent {
                 out
             }
         };
-        out.text = clip(std::mem::take(&mut out.text), self.max_output);
+        // Reports were already cut to a size that suits the model.
+        if c.name != swarm::TOOL {
+            out.text = clip(std::mem::take(&mut out.text), self.max_output);
+        }
         let copy = Output {
             text: out.text.clone(),
             touched: out.touched.clone(),
@@ -720,6 +773,180 @@ impl Agent {
         };
         self.emit(Event::ToolEnd { id: c.id.clone(), out: copy, took: t.elapsed() });
         out
+    }
+
+    /// End a call that was announced but will not run.
+    fn refuse(&self, c: &crate::llm::Call, why: &str) -> Output {
+        self.emit(Event::ToolEnd { id: c.id.clone(), out: Output::error(why), took: Duration::ZERO });
+        Output::error(why)
+    }
+
+    fn defs(&self) -> Vec<ToolDef> {
+        let mut v = self.tools.defs();
+        if self.seat.is_some() {
+            v.retain(|d| d.name != "open_target");
+        } else if self.workers > 0 {
+            v.push(swarm::def(self.workers));
+        }
+        if self.goal_active() {
+            v.push(goal::def());
+        }
+        v
+    }
+
+    // ---- swarm -------------------------------------------------------------
+
+    /// A worker may only write files that no other worker writes.
+    fn claim(&self, c: &crate::llm::Call) -> anyhow::Result<()> {
+        if let Some(s) = self.seat.as_ref().filter(|_| crate::tools::code::is_edit(&c.name))
+            && let Some(p) = parse_args(&c.args)?["path"].as_str()
+        {
+            s.claims.take(&self.tools.ws.resolve(p), &s.name)?;
+        }
+        Ok(())
+    }
+
+    /// The arguments as they apply to a worker.
+    fn seated(&self, c: &crate::llm::Call, mut args: Value) -> anyhow::Result<Value> {
+        let Some(s) = &self.seat else { return Ok(args) };
+        if c.name == "open_target" {
+            anyhow::bail!("workers share the current target and cannot change it. Pass `file` to read another binary.");
+        }
+        self.claim(c)?;
+        if let Some(t) = s.target.as_ref().filter(|_| crate::tools::native::has(&c.name))
+            && crate::tools::Args(&args).opt("file").is_none()
+        {
+            args["file"] = json!(t.display().to_string());
+        }
+        Ok(args)
+    }
+
+    /// An agent like this one, with a conversation of its own.
+    fn worker(&self, seat: Seat, tx: mpsc::UnboundedSender<Event>) -> Agent {
+        Agent {
+            client: self.client.clone(),
+            tools: self.tools.clone(),
+            msgs: vec![],
+            system: format!("{}\n\n{}", self.system, swarm::WORKER),
+            meta: Meta::default(),
+            window: self.window,
+            measured: (0, 0),
+            max_steps: self.max_steps,
+            goal_steps: self.goal_steps,
+            max_output: self.max_output,
+            approval: self.approval.clone(),
+            allowed: self.allowed.clone(),
+            asking: self.asking.clone(),
+            workers: 0,
+            seat: Some(seat),
+            spent: Mutex::default(),
+            inbox: Arc::default(),
+            saved: Arc::default(),
+            announced: None,
+            goal: Arc::default(),
+            choice: Arc::default(),
+            goal_told: None,
+            tx,
+        }
+    }
+
+    /// Do one task and report. Boxed, because it runs inside a tool call of
+    /// the same loop.
+    fn work(mut self, text: String, cancel: CancellationToken) -> Pin<Box<dyn Future<Output = swarm::Report> + Send>> {
+        Box::pin(async move {
+            self.msgs.push(Msg::User { text });
+            let mut error = self.run(&cancel).await.err().map(|e| e.to_string());
+            let answered = |m: &[Msg]| matches!(m.last(), Some(Msg::Assistant(a)) if a.calls.is_empty());
+            let done = error.is_none() && !cancel.is_cancelled() && answered(&self.msgs);
+            // Out of steps: what it found out must not be lost.
+            if !done && error.is_none() && !cancel.is_cancelled() {
+                self.msgs.push(Msg::User {
+                    text: "Your steps are used up. Write the report now, without calling tools: what is done, what you know, and what is left.".into(),
+                });
+                if let Some(client) = self.client.clone() {
+                    match self.ask(&client, &self.msgs, &self.defs(), &cancel, false).await {
+                        Ok(r) => {
+                            self.meta.usage.add(r.usage.unwrap_or_default());
+                            self.msgs.push(Msg::Assistant(r.msg));
+                        }
+                        Err(e) => error = Some(e.to_string()),
+                    }
+                }
+            }
+            let said = self.msgs.iter().rev().find_map(|m| match m {
+                Msg::Assistant(a) if !a.text.trim().is_empty() => Some(a.text.clone()),
+                _ => None,
+            });
+            let mut text = said.unwrap_or_else(|| "It gave no report.".into());
+            if let Some(e) = error {
+                text = format!("Stopped by an error: {e}\nIts last words: {text}");
+            } else if cancel.is_cancelled() {
+                text = format!("Cancelled by the analyst.\nIts last words: {text}");
+            }
+            swarm::Report { text, done, usage: self.meta.usage }
+        })
+    }
+
+    async fn swarm(&self, id: &str, args: Value, cancel: &CancellationToken) -> Output {
+        if self.seat.is_some() || self.workers == 0 {
+            return Output::error("error: swarms are not available here; do the work yourself");
+        }
+        let brief = args["brief"].as_str().unwrap_or_default().to_string();
+        let (ws, n) = (self.tools.ws.clone(), self.workers);
+        let plan = match tokio::task::spawn_blocking(move || swarm::plan(&ws, &args, n)).await {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => return Output::error(format!("error: {e:#}")),
+            Err(e) => return Output::error(format!("internal error: {e}")),
+        };
+        let waiting = plan.jobs.iter().map(|j| swarm::Worker {
+            name: j.name.clone(),
+            status: swarm::Status::Waiting,
+            doing: String::new(),
+            calls: 0,
+        });
+        let emit = |e| self.emit(e);
+        let board = swarm::Board { id, workers: Mutex::new(waiting.collect()), running: Mutex::default(), emit: &emit };
+        let claims = swarm::Claims::default();
+        let target = plan.target.as_ref().map(|b| b.img.path.clone());
+        let jobs = (0..plan.jobs.len()).map(|i| {
+            let seat = Seat { name: plan.jobs[i].name.clone(), claims: claims.clone(), target: target.clone() };
+            let (plan, board, brief) = (&plan, &board, &brief);
+            async move {
+                if cancel.is_cancelled() {
+                    board.set(i, swarm::Status::Stopped, "not started");
+                    return (i, swarm::Report { text: "Not started.".into(), done: false, usage: Usage::default() });
+                }
+                board.set(i, swarm::Status::Working, "reading the brief");
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                // Made only now, so that names given by earlier workers are in it.
+                let mut job = self.worker(seat, tx).work(swarm::opening(plan, i, brief), cancel.clone());
+                let r = loop {
+                    tokio::select! {
+                        biased;
+                        Some(e) = rx.recv() => board.on(i, e),
+                        r = &mut job => break r,
+                    }
+                };
+                while let Ok(e) = rx.try_recv() {
+                    board.on(i, e);
+                }
+                self.spent.lock().unwrap().add(r.usage);
+                let status = if r.done { swarm::Status::Done } else { swarm::Status::Stopped };
+                board.set(i, status, r.text.trim().lines().next().unwrap_or_default());
+                (i, r)
+            }
+        });
+        let jobs: Vec<_> = jobs.collect();
+        // In any order, so that a slow worker does not hold up the queue.
+        let mut reports: Vec<(usize, swarm::Report)> =
+            futures_util::stream::iter(jobs).buffer_unordered(self.workers).collect().await;
+        reports.sort_by_key(|r| r.0);
+        let reports: Vec<swarm::Report> = reports.into_iter().map(|r| r.1).collect();
+        if let Some(g) = self.goal.lock().unwrap().as_mut() {
+            g.worked();
+        }
+        let ok = reports.iter().any(|r| r.done);
+        Output { ok, ..Output::text(swarm::summary(&plan, &reports, self.window)) }
     }
 
     fn update_goal(&self, args: &Value) -> Output {
@@ -801,7 +1028,7 @@ impl Agent {
             }
         }
         // Providers reject a history with calls when no tools are declared.
-        let defs = self.tools.defs();
+        let defs = self.defs();
         let r = self.ask(&client, &ask, &defs, cancel, false).await?;
         if r.stop == Stop::Cancelled {
             return Ok(());

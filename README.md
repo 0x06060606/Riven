@@ -9,6 +9,7 @@
 - **Shows its work.** The code view follows the agent, and the strip at the top marks where in the file it has looked. Click any address to go there.
 - **Works on whole folders.** Open every binary of a program at once. The agent searches across them, and calls lead from one file into the next.
 - **Writes code.** It can rewrite a function, a library or a program in Rust or any other language, with diffs, undo and progress tracking.
+- **Works in parallel.** A [swarm](#swarms) of agents can divide the functions of a binary between them.
 - **Remembers.** Names, comments and findings are saved per file hash, and appear in every later disassembly.
 - **Asks first.** By default, nothing that runs a command or changes a file happens without your approval.
 
@@ -98,6 +99,24 @@ A goal does not change what needs approval. In `ask` mode Riven waits for you at
 
 In scripts, `riven run "..." --goal` does the same, and exits with status 2 if the goal is not met.
 
+## Swarms
+
+For a job with many independent parts, let several agents work at the same time:
+
+```text
+/swarm Name every function in this binary
+/swarm Rewrite the remaining functions of core.dll in Rust
+```
+
+The agent you talk to leads. It writes a brief, and either divides the work itself or has Riven split a binary's functions into batches, which keeps callers and callees together. Each worker then has a conversation of its own, so it reads its batch without filling up the others' context, and sends back a short report. The conversation shows what every worker is doing. The agent can also start a swarm on its own when a job is large enough.
+
+- Four workers run at once and the rest of the batches wait. `swarm_workers` changes that, up to 32, and `0` turns swarms off. If your provider limits requests, use fewer.
+- Workers share names, comments and findings as they make them. A project file belongs to the first worker that writes it, so that they do not overwrite each other.
+- The [approval mode](#approval-modes) applies to workers too. The card says which one is asking, and "always" covers them all.
+- Esc stops the whole swarm. What the workers named, recorded and wrote is kept, and `/undo` takes back their files together. Their conversations are not saved, only the reports.
+
+A swarm is faster, not cheaper: every worker reads the brief and the overview again, and pays for its own context.
+
 ## Approval modes
 
 | Mode | Project code | Commands and other files |
@@ -172,6 +191,7 @@ theme = "rift"              # rift, abyss, phosphor or bone
 motion = true               # animations
 max_steps = 100             # model calls per turn before pausing
 goal_steps = 1000           # the same while a goal is active
+swarm_workers = 4           # agents a swarm runs at once; 0 turns swarms off
 instructions = "Prefer short answers."
 
 [providers.work]

@@ -264,6 +264,8 @@ impl Prompt {
 
 /// A pending request to run something.
 pub struct Approval {
+    /// The worker of a swarm that asks.
+    pub who: Option<String>,
     pub name: String,
     pub what: String,
     pub scope: String,
@@ -274,10 +276,10 @@ pub struct Approval {
 }
 
 impl Approval {
-    pub fn new(name: String, what: String, scope: String, reply: oneshot::Sender<Decision>) -> Approval {
+    pub fn new(who: Option<String>, name: String, what: String, scope: String, reply: oneshot::Sender<Decision>) -> Approval {
         // Project edits can be undone, so they need no reading to the end.
         let seen = scope == crate::tools::EDITS;
-        Approval { name, what, scope, reply: Some(reply), scroll: 0, seen }
+        Approval { who, name, what, scope, reply: Some(reply), scroll: 0, seen }
     }
 
     fn body(&self, w: usize, t: &Theme) -> Vec<Vec<Span<'static>>> {
@@ -316,13 +318,17 @@ impl Approval {
             buf.set_string(a.x, y, "▌", t.fg(glow));
         }
         let (engine, name) = super::transcript::title(&self.name, &serde_json::Value::Null);
-        let verb = match self.name.as_str() {
+        let verb: String = match self.name.as_str() {
             "run_command" => "Run this command?".into(),
             "write_file" => "Write this file?".into(),
             "edit_file" => "Make this change?".into(),
             "patch_bytes" => "Write a patched copy?".into(),
             _ if self.scope.starts_with("read in ") => "Read outside the workspace?".into(),
             _ => format!("Let {} run {name}?", engine.as_deref().unwrap_or("the engine")),
+        };
+        let verb = match &self.who {
+            Some(w) => format!("{verb}  (worker {})", clean(w)),
+            None => verb,
         };
         buf.set_stringn(a.x + 3, a.y + 1, verb, a.width as usize - 4, t.fg(t.warn).add_modifier(ratatui::style::Modifier::BOLD));
         let w = a.width.saturating_sub(6) as usize;

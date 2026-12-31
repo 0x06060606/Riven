@@ -16,6 +16,7 @@ use crate::llm::{Client, ModelInfo, Msg, Usage};
 use crate::mcp::Status;
 use crate::re::Binary;
 use crate::session;
+use crate::swarm;
 use crate::tools::{Tools, native};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
@@ -48,6 +49,7 @@ pub enum Ui {
 
 pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("goal", "[objective | pause | resume | clear]", "Set an objective and work until it is met"),
+    ("swarm", "<task>", "Divide a large job between several agents that work at the same time"),
     ("open", "<path>", "Open a binary, or a folder of them"),
     ("files", "", "Show the workspace: binaries and code"),
     ("project", "[folder]", "Choose the folder code is written to"),
@@ -612,7 +614,7 @@ impl App {
                         self.talk.push(Block::Text { text: a.text.clone(), live: false });
                     }
                     for x in &a.calls {
-                        self.talk.push(Block::Tool(Tool {
+                        self.talk.push(Block::Tool(Box::new(Tool {
                             id: x.id.clone(),
                             name: x.name.clone(),
                             args: crate::tools::parse_args(&x.args).unwrap_or_default(),
@@ -620,8 +622,9 @@ impl App {
                             took: Duration::ZERO,
                             started: Instant::now(),
                             file: None,
+                            workers: vec![],
                             diff: past_diff(&x.name, &crate::tools::parse_args(&x.args).unwrap_or_default()),
-                        }));
+                        })));
                     }
                 }
                 Msg::Tool { id, content, ok, .. } => self.talk.finish_tool(id, content.clone(), *ok, Duration::ZERO),
@@ -797,6 +800,17 @@ impl App {
                 }
             }
             "goal" => self.goal(args),
+            "swarm" if self.cfg.swarm_workers == 0 => self.toast("swarms are off: swarm_workers is 0 in config.toml"),
+            "swarm" if args.is_empty() => self.input.set("/swarm "),
+            "swarm" if self.client.is_none() => {
+                self.input.set(format!("/swarm {args}"));
+                self.toast("choose a model first");
+                if self.provider.is_some() { self.pick_model() } else { self.pick_provider() }
+            }
+            "swarm" => {
+                self.send(format!("Use a swarm for this: {args}"));
+                self.remember();
+            }
             "context" => self.set_context(args),
             "undo" if self.work.is_some() => self.toast("wait for the current turn, or press Esc to stop it"),
             "undo" => {
@@ -1180,7 +1194,7 @@ impl App {
             Event::ToolStart { id, name, args } => {
                 let (_, n) = title(&name, &args);
                 self.doing(format!("running {n}"));
-                self.talk.push(Block::Tool(Tool {
+                self.talk.push(Block::Tool(Box::new(Tool {
                     id,
                     name,
                     args,
@@ -1189,7 +1203,8 @@ impl App {
                     started: Instant::now(),
                     file: None,
                     diff: None,
-                }));
+                    workers: vec![],
+                })));
             }
             Event::ToolEnd { id, out, took } => {
                 self.doing("waiting for the model");
@@ -1237,8 +1252,8 @@ impl App {
                 self.talk.enrich(&id, out.file, out.diff);
                 self.talk.finish_tool(&id, out.text, out.ok, took);
             }
-            Event::Approve { name, what, scope, reply } => {
-                self.approvals.push_back(Approval::new(name, what, scope, reply));
+            Event::Approve { who, name, what, scope, reply } => {
+                self.approvals.push_back(Approval::new(who, name, what, scope, reply));
                 self.bell |= !self.focused;
             }
             Event::Usage { total, context, window } => {
@@ -1252,6 +1267,30 @@ impl App {
             Event::Notice(s) => {
                 self.talk.settle();
                 self.say(s);
+            }
+            Event::Swarm { id, workers } => {
+                let busy = workers.iter().filter(|w| w.status == swarm::Status::Working).count();
+                let done = workers.iter().filter(|w| matches!(w.status, swarm::Status::Done | swarm::Status::Stopped)).count();
+                self.doing(format!("swarm: {busy} working, {done} of {} finished", workers.len()));
+                self.talk.swarm(&id, workers);
+            }
+            Event::Worked { name, out } => {
+                // Several workers at once would tear the view back and forth,
+                // so it only shows what changed and stays where it is.
+                if out.opened {
+                    self.sync();
+                }
+                if out.opened || out.changed.is_some() {
+                    self.list_files();
+                }
+                if let Some(b) = self.bin().filter(|b| out.file.as_ref() == Some(&b.img.path)) {
+                    if let Some(s) = &mut self.strip {
+                        s.touch(&b, &out.touched);
+                    }
+                    if matches!(name.as_str(), "annotate" | "mark_rewritten") {
+                        self.insp.refresh(&b);
+                    }
+                }
             }
             Event::Goal(g) => match g.status {
                 GoalStatus::Done => {

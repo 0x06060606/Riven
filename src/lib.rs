@@ -7,6 +7,7 @@ pub mod llm;
 pub mod mcp;
 pub mod re;
 pub mod session;
+pub mod swarm;
 pub mod tools;
 pub mod tui;
 pub mod workspace;

@@ -89,6 +89,15 @@ pub struct Usage {
     pub cost: f64,
 }
 
+impl Usage {
+    pub fn add(&mut self, u: Usage) {
+        self.input += u.input;
+        self.cached += u.cached;
+        self.output += u.output;
+        self.cost += u.cost;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
     Done,
@@ -586,15 +595,17 @@ pub fn msg_tokens(m: &Msg) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Provider, model_is_claude, stated_limit};
+    use super::{Client, Provider, model_is_claude, stated_limit};
 
     #[test]
     fn fallback_is_limited_to_claude_and_can_be_disabled() {
         assert!(model_is_claude("claude-opus-5-6") && model_is_claude("anthropic/claude-opus-5.6"));
         assert!(!model_is_claude("my-model"));
-        for (chosen, want) in
-            [(Some("claude-opus-5-5"), "claude-opus-5-5"), (Some(String::new()), "claude-opus-4-8"), (None, "claude-opus-4-8")]
-        {
+        for (chosen, want) in [
+            (Some("claude-opus-5-5".to_string()), "claude-opus-5-5"),
+            (Some(String::new()), "claude-opus-4-8"),
+            (None, "claude-opus-4-8"),
+        ] {
             let p = Provider { base_url: "http://example.test/v1".into(), cyber_fallback: chosen, ..Default::default() };
             assert_eq!(super::fallback_model(&Client::new("p", p, "claude-opus-5-6".into()).unwrap()).unwrap(), want);
         }

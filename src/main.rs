@@ -5,6 +5,7 @@ use riven::config::{Api, Approval, Config, McpServer, Provider, State};
 use riven::goal::{Goal, Status as GoalStatus};
 use riven::llm::Client;
 use riven::mcp::{Hub, Places, Status};
+use riven::swarm::Status as WorkerStatus;
 use riven::tools::{Tools, Workspace, native};
 use riven::tui::text::plain;
 use std::io::{IsTerminal, Read, Write};
@@ -305,6 +306,7 @@ async fn headless(
     // as it arrives, but a script must get only what counts.
     let live = out.is_terminal();
     let mut reply = String::new();
+    let mut told = std::collections::HashMap::new();
     while let Some(e) = rx.recv().await {
         match e {
             Event::Text(t) => {
@@ -324,17 +326,32 @@ async fn headless(
             Event::ToolEnd { out, took, .. } if !out.ok => {
                 eprintln!("  failed after {} ms: {}", took.as_millis(), plain(&out.text))
             }
-            Event::Approve { name, what, scope, reply } => {
+            Event::Approve { who, name, what, scope, reply } => {
                 let what = plain(what.lines().next().unwrap_or_default());
                 let hint = match name.as_str() {
                     _ if scope.starts_with("read in ") => "open its folder with -t",
                     "write_file" | "edit_file" => "pass --allow-edits",
                     _ => "pass --unrestricted",
                 };
-                eprintln!("  refused {} ({what}): {hint} to allow it", plain(&name));
+                let who = who.map(|w| format!(" for {w}")).unwrap_or_default();
+                eprintln!("  refused {}{} ({what}): {hint} to allow it", plain(&name), plain(&who));
                 let _ = reply.send(Decision::No);
             }
             Event::Notice(n) => eprintln!("· {}", plain(&n)),
+            Event::Swarm { id, workers } => {
+                for w in workers.into_iter().filter(|w| w.status != WorkerStatus::Waiting) {
+                    let mark = match w.status {
+                        WorkerStatus::Done => "✓",
+                        WorkerStatus::Stopped => "✗",
+                        _ => "→",
+                    };
+                    let line = format!("{mark} [{}] {}", w.name, w.doing);
+                    // Each event has the state of every worker; say only what is new.
+                    if told.insert((id.clone(), w.name), line.clone()).as_ref() != Some(&line) {
+                        eprintln!("{}", plain(&line));
+                    }
+                }
+            }
             Event::Goal(g) => {
                 let (done, all) = g.progress();
                 eprintln!("◎ goal {:?}: {done} of {all} items, {} steps. {}", g.status, g.steps, plain(&g.note));

@@ -4,6 +4,7 @@ use super::highlight;
 use super::markdown;
 use super::text::{chop, clean, count, duration, fit, wrap};
 use super::theme::{Theme, c, mix};
+use crate::swarm::{self, Status, Worker};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -20,6 +21,8 @@ pub struct Tool {
     pub file: Option<std::path::PathBuf>,
     /// For file edits: summary line, then a unified diff.
     pub diff: Option<String>,
+    /// For a swarm: where each worker stands.
+    pub workers: Vec<Worker>,
 }
 
 pub enum Block {
@@ -34,7 +37,7 @@ pub enum Block {
         started: Instant,
         took: Duration,
     },
-    Tool(Tool),
+    Tool(Box<Tool>),
     Notice(String),
     /// A goal was reached.
     Met(String),
@@ -137,6 +140,14 @@ impl Transcript {
         if let Some(Item { block: Block::Tool(t), cache, .. }) = it {
             t.out = Some((out, ok));
             t.took = took;
+            *cache = None;
+        }
+    }
+
+    pub fn swarm(&mut self, id: &str, now: Vec<Worker>) {
+        let it = self.items.iter_mut().rev().find(|i| matches!(&i.block, Block::Tool(t) if t.id == id && t.out.is_none()));
+        if let Some(Item { block: Block::Tool(t), cache, .. }) = it {
+            t.workers = now;
             *cache = None;
         }
     }
@@ -329,6 +340,10 @@ pub fn gist(name: &str, args: &Value) -> String {
     if name == crate::goal::TOOL {
         return one(&a["status"]).unwrap_or_default();
     }
+    if name == swarm::TOOL {
+        let brief = a["brief"].as_str().unwrap_or_default();
+        return clean(brief.trim().lines().next().unwrap_or("")).trim().into();
+    }
     let keys = [
         "target", "command", "path", "filter", "pattern", "query", "name", "title", "address", "function", "text", "hex",
         "output",
@@ -372,6 +387,7 @@ fn outcome(name: &str, out: &str, ok: bool) -> String {
         "open_target" | "overview" => out.lines().find_map(|l| l.strip_prefix("kind: ")).unwrap_or("").into(),
         "run_command" => last.trim_matches(['[', ']']).into(),
         crate::goal::TOOL if first.starts_with("not closed") => "checking the result first".into(),
+        swarm::TOOL => first.split("; ").next().unwrap_or(first).into(),
         crate::goal::TOOL => first.split(". ").next().unwrap_or(first).into(),
         "annotate" => first.split_once(": ").map_or(first, |x| x.1).into(),
         "record_finding" => first.into(),
@@ -394,6 +410,7 @@ fn tool(x: &Tool, open: bool, w: usize, t: &Theme, secs: f32) -> Vec<Line<'stati
         "write_file" | "edit_file" | "add_to_workspace" => "✚",
         "mark_rewritten" => "✓",
         crate::goal::TOOL => "◎",
+        swarm::TOOL => "⁂",
         _ if engine.is_some() => "◈",
         _ => "◆",
     };
@@ -450,6 +467,7 @@ fn tool(x: &Tool, open: bool, w: usize, t: &Theme, secs: f32) -> Vec<Line<'stati
             v.push(Line::styled(format!("  │ … {} more items", list.len() - 12), t.f()));
         }
     }
+    worker_lines(&x.workers, w, t, secs, &mut v);
     if !open {
         return v;
     }
@@ -486,6 +504,37 @@ fn tool(x: &Tool, open: bool, w: usize, t: &Theme, secs: f32) -> Vec<Line<'stati
         }
     }
     v
+}
+
+/// One line for each worker.
+fn worker_lines(all: &[Worker], w: usize, t: &Theme, secs: f32, v: &mut Vec<Line<'static>>) {
+    let names = all.iter().map(|k| super::text::width(&clean(&k.name))).max().unwrap_or(0).min(24);
+    // The queue can be long, and there is nothing to see in it.
+    for k in all.iter().filter(|k| k.status != Status::Waiting) {
+        let (mark, col) = match k.status {
+            Status::Done => ("✓", t.ok),
+            Status::Stopped => ("✗", t.err),
+            _ => (spinner(secs), t.ramp[0]),
+        };
+        let name = fit(&clean(&k.name), names);
+        let pad = " ".repeat(names.saturating_sub(super::text::width(&name)) + 2);
+        let tail = if k.calls == 1 { "1 call".into() } else { format!("{} calls", k.calls) };
+        let room = w.saturating_sub(names + tail.len() + 11);
+        let doing = fit(&clean(&k.doing.replace('\n', " ")), room);
+        let gap = " ".repeat(room.saturating_sub(super::text::width(&doing)) + 2);
+        let l = vec![
+            Span::styled("  │ ", t.fg(t.line)),
+            Span::styled(format!("{mark} "), t.fg(col)),
+            Span::styled(format!("{name}{pad}"), t.t()),
+            Span::styled(format!("{doing}{gap}"), t.d()),
+            Span::styled(tail, t.f()),
+        ];
+        v.push(Line::from(chop(l, w.max(8)).swap_remove(0)));
+    }
+    let queued = all.iter().filter(|k| k.status == Status::Waiting).count();
+    if queued > 0 {
+        v.push(Line::styled(format!("  │ … {queued} waiting"), t.f()));
+    }
 }
 
 /// A diff with the code itself coloured. Closed, it shows the first lines.

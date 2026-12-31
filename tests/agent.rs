@@ -831,3 +831,236 @@ async fn the_goal_survives_compaction_word_for_word() {
     let first = seen[4]["messages"][1]["content"].as_str().unwrap();
     assert!(first.contains("SUMMARY") && first.contains("Goal: port every export of core.dll exactly"), "{first}");
 }
+
+/// A provider that answers any number of requests at once, going by what they
+/// say. `most` is the largest number of worker requests that overlapped.
+struct Routed {
+    mock: Mock,
+    most: Arc<Mutex<(usize, usize)>>,
+}
+
+async fn routed(answer: fn(&str, &[Value]) -> Step) -> Routed {
+    home();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let most: Arc<Mutex<(usize, usize)>> = Arc::default();
+    let (log, busy) = (seen.clone(), most.clone());
+    tokio::spawn(async move {
+        loop {
+            let (mut c, _) = l.accept().await.unwrap();
+            let (log, busy) = (log.clone(), busy.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let body: Value = loop {
+                    let mut b = [0u8; 65536];
+                    let n = c.read(&mut b).await.unwrap();
+                    buf.extend_from_slice(&b[..n]);
+                    let Some(h) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    if let Ok(v) = serde_json::from_slice(&buf[h + 4..]) {
+                        break v;
+                    }
+                };
+                let msgs = body["messages"].as_array().unwrap().clone();
+                let first = msgs[1]["content"].as_str().unwrap().to_string();
+                let who = first.strip_prefix("You are worker `").and_then(|s| s.split('`').next()).unwrap_or("lead").to_string();
+                log.lock().unwrap().push(body);
+                if who != "lead" {
+                    let mut b = busy.lock().unwrap();
+                    b.0 += 1;
+                    b.1 = b.1.max(b.0);
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if who != "lead" {
+                    busy.lock().unwrap().0 -= 1;
+                }
+                let (st, ty, text) = match answer(&who, &msgs[2..]) {
+                    Step::Http(st, v) => (st, "application/json", v.to_string()),
+                    Step::Sse(ev) => {
+                        let ev: String = ev.iter().map(|e| format!("data: {e}\n\n")).collect();
+                        (200, "text/event-stream", ev + "data: [DONE]\n\n")
+                    }
+                    _ => unreachable!(),
+                };
+                let o = format!("HTTP/1.1 {st} X\r\ncontent-type: {ty}\r\nconnection: close\r\n\r\n{text}");
+                let _ = c.write_all(o.as_bytes()).await;
+                let _ = c.shutdown().await;
+            });
+        }
+    });
+    Routed { mock: Mock { url, seen }, most }
+}
+
+impl Mock {
+    /// The last tool result the lead got.
+    fn result(&self) -> String {
+        let seen = self.seen.lock().unwrap();
+        let lead =
+            seen.iter().rev().find(|r| !r["messages"][1]["content"].as_str().unwrap().starts_with("You are worker")).unwrap();
+        lead["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string()
+    }
+}
+
+fn swarm(names: &[&str]) -> Step {
+    let tasks: Vec<Value> = names.iter().map(|n| json!({"name": n, "task": format!("do part {n}")})).collect();
+    calls(&[("swarm", json!({"brief": "the common brief", "tasks": tasks}))])
+}
+
+#[tokio::test]
+async fn a_swarm_works_in_parallel_and_reports_in_order() {
+    let m = routed(|who, after| match (who, after.len()) {
+        ("lead", 0) => swarm(&["a", "b", "c", "d", "e", "f"]),
+        ("lead", _) => text("all done"),
+        // The first one takes longest.
+        ("a", 0..=5) | (_, 0) => calls(&[("workspace", json!({"filter": format!("{who}{}", after.len())}))]),
+        _ => text(&format!("report of {who}")),
+    })
+    .await;
+    let mut r = rig(&m.mock, 100_000, BTreeMap::new(), Api::Chat).await;
+    let ev = r.turn("go", || Decision::No).await;
+    assert_eq!((error(&ev), said(&ev).as_str()), (None, "all done"), "workers do not talk in the conversation");
+    assert_eq!(m.most.lock().unwrap().1, 4, "as many at once as configured, and no more");
+    let res = m.mock.result();
+    assert!(res.starts_with("6 of 6 workers finished"), "{res}");
+    let at: Vec<usize> = ["a", "b", "c", "d", "e", "f"].iter().map(|n| res.find(&format!("report of {n}")).unwrap()).collect();
+    assert!(at.is_sorted(), "{res}");
+    let Some(Event::Swarm { workers, .. }) = ev.iter().rev().find(|e| matches!(e, Event::Swarm { .. })) else { panic!() };
+    assert!(workers.iter().all(|w| w.status == riven::swarm::Status::Done && w.calls > 0));
+    // Two of the lead's, two for each of five workers, and four for the first.
+    let total = ev.iter().rev().find_map(|e| if let Event::Usage { total, .. } = e { Some(total.output) } else { None });
+    assert_eq!(total, Some(70), "tokens of workers count");
+    let seen = m.mock.seen.lock().unwrap();
+    let offers = |v: &Value, t: &str| v["tools"].as_array().unwrap().iter().any(|d| d["function"]["name"] == t);
+    for v in seen.iter() {
+        let first = v["messages"][1]["content"].as_str().unwrap();
+        let worker = first.starts_with("You are worker");
+        assert_eq!(offers(v, "swarm"), !worker);
+        assert_eq!(offers(v, "open_target"), !worker);
+        assert!(!worker || first.contains("the common brief") && first.contains("do part"));
+    }
+}
+
+#[tokio::test]
+async fn a_swarm_divides_functions_and_stays_on_its_target() {
+    let m = routed(|who, after| match (who, after.len()) {
+        ("lead", 0) => calls(&[("swarm", json!({"brief": "look", "functions": {"todo": "all"}}))]),
+        ("lead", _) => text("ok"),
+        (_, 0) => calls(&[("overview", json!({})), ("open_target", json!({"path": "other"}))]),
+        _ => text("done"),
+    })
+    .await;
+    let mut r = rig(&m.mock, 100_000, BTreeMap::new(), Api::Chat).await;
+    let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/samples");
+    let b = r.tools.ws.open(&samples.join("elf-x64.so")).unwrap();
+    let ws = r.tools.ws.clone();
+    let cmd = r.cmd.clone();
+    cmd.send(Cmd::Submit("go".into(), CancellationToken::new())).ok().unwrap();
+    // The analyst looks at another file as soon as the swarm runs.
+    while !matches!(r.ev.recv().await.unwrap(), Event::Swarm { .. }) {}
+    ws.open(&samples.join("pe-arm64.dll")).unwrap();
+    r.drain(|| Decision::No).await;
+    let seen = m.mock.seen.lock().unwrap();
+    let mut given = vec![];
+    for v in seen.iter() {
+        let msgs = v["messages"].as_array().unwrap();
+        let first = msgs[1]["content"].as_str().unwrap();
+        if !first.starts_with("You are worker") {
+            continue;
+        }
+        if msgs.len() == 2 {
+            given.extend(
+                first
+                    .split("(address, size, name):\n")
+                    .nth(1)
+                    .unwrap()
+                    .lines()
+                    .map(|l| l.split("  ").next().unwrap().to_string()),
+            );
+        } else {
+            assert!(msgs[3]["content"].as_str().unwrap().starts_with("elf-x64.so"), "{}", msgs[3]);
+            assert!(msgs[4]["content"].as_str().unwrap().contains("cannot change it"));
+        }
+    }
+    given.sort();
+    let mut all: Vec<String> =
+        b.an.functions.iter().filter(|f| !b.an.thunks.contains_key(&f.addr)).map(|f| format!("{:#x}", f.addr)).collect();
+    all.sort();
+    assert_eq!(given, all, "every function goes to exactly one worker");
+}
+
+#[tokio::test]
+async fn workers_do_not_overwrite_each_other_and_ask_once() {
+    let d = tempfile::tempdir().unwrap();
+    let m = routed(|who, after| match (who, after.len()) {
+        ("lead", 0) => swarm(&["a", "b", "c"]),
+        ("lead", _) => text("ok"),
+        (_, 0) => calls(&[
+            ("write_file", json!({"path": format!("src/{who}.rs"), "content": who})),
+            ("write_file", json!({"path": "src/shared.rs", "content": who})),
+        ]),
+        _ => text("done"),
+    })
+    .await;
+    let mut r = rig(&m.mock, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.tools.ws.set_project(d.path()).unwrap();
+    r.cmd.send(Cmd::Submit("go".into(), CancellationToken::new())).ok().unwrap();
+    let mut asked = vec![];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(20), r.ev.recv()).await.expect("stuck").unwrap() {
+            Event::Approve { who, reply, .. } => {
+                asked.push(who.expect("the card names the worker"));
+                // The others arrive at the same question meanwhile.
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                drop(reply.send(Decision::Always));
+            }
+            Event::TurnEnd { error, .. } => break assert_eq!(error, None),
+            _ => {}
+        }
+    }
+    assert_eq!(asked.len(), 1, "one answer of always is enough: {asked:?}");
+    let root = r.tools.ws.project();
+    for n in ["a", "b", "c"] {
+        assert_eq!(std::fs::read_to_string(root.join(format!("src/{n}.rs"))).unwrap(), n);
+    }
+    assert_eq!(m.mock.seen.lock().unwrap().iter().filter(|v| v["messages"].to_string().contains("belongs to worker")).count(), 2);
+    // The whole swarm is one turn.
+    r.tools.ws.undo().unwrap();
+    assert!(!root.join("src/a.rs").exists() && !root.join("src/shared.rs").exists());
+}
+
+#[tokio::test]
+async fn one_failing_worker_does_not_stop_the_others() {
+    let m = routed(|who, after| match (who, after.len()) {
+        ("lead", 0) => swarm(&["good", "bad"]),
+        ("lead", _) => text("ok"),
+        ("bad", 0) => calls(&[("workspace", json!({}))]),
+        ("bad", _) => Step::Http(401, json!({"error": {"message": "no more"}})),
+        _ => text("fine"),
+    })
+    .await;
+    let mut r = rig(&m.mock, 100_000, BTreeMap::new(), Api::Chat).await;
+    assert_eq!(error(&r.turn("go", || Decision::No).await), None);
+    let res = m.mock.result();
+    assert!(res.starts_with("1 of 2 workers finished") && res.contains("## good\nfine"), "{res}");
+    assert!(res.contains("## bad (NOT FINISHED)") && res.contains("no more"), "{res}");
+}
+
+#[tokio::test]
+async fn interrupting_stops_the_whole_swarm() {
+    let m = routed(|who, _| match who {
+        "lead" => swarm(&["a", "b", "c", "d", "e", "f"]),
+        // Never comes to an end by itself.
+        _ => calls(&[("workspace", json!({"filter": format!("{:?}", std::time::Instant::now())}))]),
+    })
+    .await;
+    let mut r = rig(&m.mock, 100_000, BTreeMap::new(), Api::Chat).await;
+    let cancel = CancellationToken::new();
+    r.cmd.send(Cmd::Submit("go".into(), cancel.clone())).ok().unwrap();
+    while !matches!(r.ev.recv().await.unwrap(), Event::Worked { .. }) {}
+    cancel.cancel();
+    let ev = tokio::time::timeout(Duration::from_secs(5), r.drain(|| Decision::No)).await.expect("still running");
+    assert!(matches!(ev.last(), Some(Event::TurnEnd { cancelled: true, error: None })));
+    let n = m.mock.seen.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(m.mock.seen.lock().unwrap().len(), n, "nothing goes on in the background");
+}
