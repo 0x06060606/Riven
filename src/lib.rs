@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod config;
+pub mod goal;
 pub mod llm;
 pub mod mcp;
 pub mod re;

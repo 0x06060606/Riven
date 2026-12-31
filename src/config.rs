@@ -185,6 +185,8 @@ pub struct Config {
     pub mouse: bool,
     /// Model calls allowed in one turn before Riven stops and asks.
     pub max_steps: usize,
+    /// Model calls allowed in one go while a goal is active.
+    pub goal_steps: usize,
     /// Longest tool result passed to the model, in characters.
     pub max_tool_output: usize,
     /// Extra text for the system prompt.
@@ -203,6 +205,7 @@ impl Default for Config {
             motion: true,
             mouse: true,
             max_steps: 100,
+            goal_steps: 1000,
             max_tool_output: 24_000,
             instructions: None,
             providers: BTreeMap::new(),

@@ -156,7 +156,7 @@ async fn unrestricted_mode_needs_a_deliberate_yes() {
     std::thread::sleep(Duration::from_millis(650));
     key(&mut a, 'y');
     let s = frame(&mut a, 120, 40);
-    assert!(s.contains(" ⚠ UNRESTRICTED ") && s.contains("The model can run any command"), "{s}");
+    assert!(s.contains(" ! UNRESTRICTED ") && s.contains("The model can run any command"), "{s}");
     a.command("approval", "ask");
     assert!(!frame(&mut a, 120, 40).contains(" UNRESTRICTED "));
     // Declining leaves the safe mode on.
@@ -176,7 +176,7 @@ async fn the_files_view_switches_between_binaries_and_code() {
     std::fs::write(d.path().join("src/main.rs"), "fn main() {\n    let x = 1;\n}\n").unwrap();
     let mut a = app().await;
     let ws = a.tools.ws.clone();
-    ws.add_folder(d.path()).unwrap();
+    ws.add_folder(d.path(), true).unwrap();
     a.on(Ui::Listing(ws.project_files(100)));
     a.command("files", "");
     assert!(frame(&mut a, 160, 40).contains("analysing"));
@@ -199,4 +199,39 @@ async fn the_files_view_switches_between_binaries_and_code() {
     a.key(KeyEvent::from(KeyCode::End));
     a.key(KeyEvent::from(KeyCode::Enter));
     assert!(frame(&mut a, 160, 40).contains("let x = 1;"));
+}
+
+#[tokio::test]
+async fn goals_are_set_shown_and_cleared() {
+    let mut a = app().await;
+    a.command("goal", "");
+    assert_eq!(a.input.text, "/goal ");
+    // Without a model the objective is kept in the message box.
+    a.command("goal", "find the key");
+    assert_eq!(a.input.text, "/goal find the key");
+    a.key(KeyEvent::from(KeyCode::Esc));
+    let mut g = riven::goal::Goal::new("find the \x1b[31mkey\nin the binary");
+    g.update(&json!({"status": "working", "note": "n", "checklist": [{"item": "locate", "done": true}, {"item": "prove"}]}))
+        .unwrap();
+    a.set_goal(Some(g.clone()));
+    let s = frame(&mut a, 140, 40);
+    assert!(s.contains("◎ find the") && s.contains("1/2"), "{s}");
+    a.command("goal", "");
+    assert!(frame(&mut a, 140, 40).contains("prove"));
+    let args = json!({"status": "working", "note": HOSTILE, "checklist": [{"item": HOSTILE, "done": true}, "plain", 3]});
+    a.on(Ui::Agent(Event::ToolStart { id: "g".into(), name: "update_goal".into(), args }));
+    a.on(Ui::Agent(Event::ToolEnd { id: "g".into(), out: Output::text("noted; 1 of 2 items done"), took: Duration::ZERO }));
+    for status in ["blocked", "working"] {
+        g.update(&json!({"status": status, "note": HOSTILE})).unwrap();
+        a.set_goal(Some(g.clone()));
+        a.on(Ui::Agent(Event::Goal(g.clone())));
+        for (w, h) in SIZES {
+            let s = frame(&mut a, w, h);
+            assert!(!s.chars().any(|c| c.is_control()));
+        }
+    }
+    a.command("goal", "pause");
+    assert!(frame(&mut a, 140, 40).contains("paused, /goal resume"));
+    a.command("goal", "clear");
+    assert!(!frame(&mut a, 140, 40).contains("◎ find the"));
 }

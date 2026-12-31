@@ -24,10 +24,20 @@ pub struct Tool {
 
 pub enum Block {
     User(String),
-    Text { text: String, live: bool },
-    Thought { text: String, live: bool, started: Instant, took: Duration },
+    Text {
+        text: String,
+        live: bool,
+    },
+    Thought {
+        text: String,
+        live: bool,
+        started: Instant,
+        took: Duration,
+    },
     Tool(Tool),
     Notice(String),
+    /// A goal was reached.
+    Met(String),
     Error(String),
 }
 
@@ -260,6 +270,14 @@ fn render(b: &Block, open: bool, w: usize, t: &Theme, secs: f32) -> Vec<Line<'st
         }
         Block::Tool(x) => tool(x, open, w, t, secs),
         Block::Notice(s) => wrap(&[(clean(s), t.f())], w, &[Span::styled("  · ", t.f())], &[Span::raw("    ")]),
+        Block::Met(s) => {
+            let mut l = vec![Span::styled("  ◎ ", t.fg(t.ok))];
+            l.extend(s.chars().enumerate().map(|(i, ch)| {
+                let k = t.ramp_at(i as f32 / s.chars().count().max(1) as f32);
+                Span::styled(ch.to_string(), t.fg(k).add_modifier(Modifier::BOLD))
+            }));
+            chop(l, w).into_iter().map(Line::from).collect()
+        }
         Block::Error(s) => {
             let edge = [Span::styled("  ┃ ", t.fg(t.err))];
             wrap(&[(clean(s), t.fg(t.err))], w, &edge, &edge)
@@ -293,10 +311,17 @@ pub fn gist(name: &str, args: &Value) -> String {
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     };
+    if name == crate::goal::TOOL {
+        return one(&a["status"]).unwrap_or_default();
+    }
     let keys = [
         "target", "command", "path", "filter", "pattern", "query", "name", "title", "address", "function", "text", "hex",
         "output",
     ];
+    if let Some(v) = a["paths"].as_array() {
+        let l: Vec<&str> = v.iter().filter_map(|p| p.as_str()).map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p)).collect();
+        return clean(&l.join(", ").replace('\n', " "));
+    }
     let main = keys.iter().find_map(|k| one(&a[*k]).filter(|s| !s.is_empty()));
     let main = main.or_else(|| a.as_object().and_then(|o| o.values().find_map(one))).unwrap_or_default();
     let main = clean(main.lines().next().unwrap_or("")).trim().to_string();
@@ -325,8 +350,14 @@ fn outcome(name: &str, out: &str, ok: bool) -> String {
             let total = total.split(" of ").nth(1).map_or(total, |s| s.split(';').next().unwrap_or(s));
             total.trim_end_matches(" total").to_string() + if name == "search_bytes" { "" } else { " found" }
         }
+        "add_to_workspace" => {
+            let n = out.lines().filter(|l| l.starts_with("opened ")).count();
+            if n > 0 { format!("{n} opened") } else { first.into() }
+        }
         "open_target" | "overview" => out.lines().find_map(|l| l.strip_prefix("kind: ")).unwrap_or("").into(),
         "run_command" => last.trim_matches(['[', ']']).into(),
+        crate::goal::TOOL if first.starts_with("not closed") => "checking the result first".into(),
+        crate::goal::TOOL => first.split(". ").next().unwrap_or(first).into(),
         "annotate" => first.split_once(": ").map_or(first, |x| x.1).into(),
         "record_finding" => first.into(),
         "write_file" | "edit_file" => first.rsplit("  ").next().unwrap_or(first).into(),
@@ -345,8 +376,9 @@ fn tool(x: &Tool, open: bool, w: usize, t: &Theme, secs: f32) -> Vec<Line<'stati
         "run_command" => "❯",
         "annotate" => "¶",
         "record_finding" => "★",
-        "write_file" | "edit_file" => "✚",
+        "write_file" | "edit_file" | "add_to_workspace" => "✚",
         "mark_rewritten" => "✓",
+        crate::goal::TOOL => "◎",
         _ if engine.is_some() => "◈",
         _ => "◆",
     };
@@ -384,6 +416,24 @@ fn tool(x: &Tool, open: bool, w: usize, t: &Theme, secs: f32) -> Vec<Line<'stati
     if let Some(d) = x.diff.as_ref().filter(|_| x.out.as_ref().is_none_or(|o| o.1)) {
         diff_lines(d, open, w, t, &mut v);
         return v;
+    }
+    // The checklist is worth seeing without opening anything.
+    if x.name == crate::goal::TOOL
+        && let Some(list) = x.args["checklist"].as_array()
+    {
+        for i in list.iter().take(if open { 200 } else { 12 }) {
+            let done = i["done"] == true;
+            let text = clean(i["item"].as_str().or(i.as_str()).unwrap_or(""));
+            let lead = [
+                Span::styled("  │ ", t.fg(t.line)),
+                Span::styled(if done { "✓ " } else { "○ " }, t.fg(if done { t.ok } else { t.faint })),
+            ];
+            let rest = [Span::styled("  │   ", t.fg(t.line))];
+            v.extend(wrap(&[(text, if done { t.f() } else { t.t() })], w.saturating_sub(1), &lead, &rest));
+        }
+        if list.len() > 12 && !open {
+            v.push(Line::styled(format!("  │ … {} more items", list.len() - 12), t.f()));
+        }
     }
     if !open {
         return v;

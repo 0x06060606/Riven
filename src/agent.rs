@@ -1,6 +1,7 @@
 //! The agent loop: ask the model, run the tools it wants, repeat.
 
 use crate::config::{Approval, Config};
+use crate::goal::{self, Goal};
 use crate::llm::{Client, Delta, LlmError, Msg, Request, Stop, ToolDef, Usage, msg_tokens};
 use crate::session::{self, Meta};
 use crate::tools::{Output, Risk, Tools, clip, parse_args};
@@ -54,6 +55,8 @@ pub enum Event {
         context: usize,
     },
     Notice(String),
+    /// The goal changed: progress, or a new status.
+    Goal(Goal),
     TurnEnd {
         error: Option<String>,
         cancelled: bool,
@@ -68,6 +71,8 @@ pub enum Cmd {
     Load(Box<Meta>, Vec<Msg>),
 }
 
+pub type SharedGoal = Arc<Mutex<Option<Goal>>>;
+
 pub struct Agent {
     client: Option<Arc<Client>>,
     tools: Arc<Tools>,
@@ -79,6 +84,7 @@ pub struct Agent {
     /// Real size of the last prompt and reply, and how many messages it covered.
     measured: (usize, usize),
     max_steps: usize,
+    goal_steps: usize,
     max_output: usize,
     approval: Arc<RwLock<Approval>>,
     allowed: HashSet<String>,
@@ -87,6 +93,9 @@ pub struct Agent {
     saved: Arc<Mutex<String>>,
     /// Hash of the target the model has been told about.
     announced: Option<String>,
+    goal: SharedGoal,
+    /// The goal the model has been told about.
+    goal_told: Option<String>,
     tx: mpsc::UnboundedSender<Event>,
 }
 
@@ -101,9 +110,14 @@ You are Riven, a reverse engineering agent working in a terminal with a human an
 - Compute with tools. Use `decode` for decryption and encoding, not mental arithmetic.
 - If connected engines offer a decompiler (names such as `zword__decompile`, or found through `mcp_search`), use it for large functions and check important details against the disassembly.
 
+# Carrying work through
+- Finish what was asked. Do not stop at a milestone to propose a next step that you can take yourself: take it, and mention it in passing. On a large rewrite, move on to the next unfinished function or module.
+- Stop when the request is met, when a decision really belongs to the analyst, or when something you need is not on this computer. Then say exactly what is missing. Do not widen a question into a project nobody asked for.
+
 # Several files
 - The workspace can hold many binaries. `workspace` lists them and which import from which; `search_workspace` finds the file something lives in.
 - Every analysis tool takes `file`, so you can read several binaries at once without switching. Give the file name whenever you cite an address from anything but the current target.
+- Open the files you need yourself. When the trail leads into a module that is not open (an import, a LoadLibrary or dlopen name, a helper program), add it with `add_to_workspace` and go on. `find_binaries` shows what is on disk around the open files. Never ask the analyst to add a file that you can find.
 - `function` and `xrefs` show links across files: where an import is implemented, and which other files use an export.
 
 # Writing code
@@ -145,6 +159,13 @@ pub fn system_prompt(cfg: &Config, cwd: &std::path::Path) -> String {
 const OPEN: &str = "<riven-context>";
 const CLOSE: &str = "</riven-context>";
 
+const SUMMARY: &str = "Earlier messages were replaced by this summary:";
+
+/// Whether a message stands for earlier ones that were compacted.
+pub fn is_summary(text: &str) -> bool {
+    text.strip_prefix(OPEN).is_some_and(|t| t.trim_start().starts_with(SUMMARY))
+}
+
 /// The part of a user message that the user typed.
 pub fn visible(text: &str) -> &str {
     text.strip_prefix(OPEN).and_then(|t| t.split_once(CLOSE)).map_or(text, |t| t.1.trim_start())
@@ -155,6 +176,7 @@ pub struct Shared {
     pub inbox: Arc<Mutex<Vec<String>>>,
     /// Id of the saved session; empty until something is saved.
     pub session: Arc<Mutex<String>>,
+    pub goal: SharedGoal,
 }
 
 impl Agent {
@@ -162,6 +184,7 @@ impl Agent {
         let approval = Arc::new(RwLock::new(cfg.approval));
         let inbox: Arc<Mutex<Vec<String>>> = Arc::default();
         let saved: Arc<Mutex<String>> = Arc::default();
+        let goal: SharedGoal = Arc::default();
         let a = Agent {
             client: None,
             msgs: vec![],
@@ -170,16 +193,19 @@ impl Agent {
             window: DEFAULT_CONTEXT,
             measured: (0, 0),
             max_steps: cfg.max_steps.max(1),
+            goal_steps: cfg.goal_steps.max(1),
             max_output: cfg.max_tool_output.max(1000),
             approval: approval.clone(),
             allowed: HashSet::new(),
             inbox: inbox.clone(),
             saved: saved.clone(),
             announced: None,
+            goal: goal.clone(),
+            goal_told: None,
             tools,
             tx,
         };
-        (a, Shared { approval, inbox, session: saved })
+        (a, Shared { approval, inbox, session: saved, goal })
     }
 
     /// Serve commands until the sender is dropped.
@@ -201,12 +227,21 @@ impl Agent {
                     self.meta = Meta::new(self.tools.ws.project().display().to_string());
                     self.measured = (0, 0);
                     self.announced = None;
+                    *self.goal.lock().unwrap() = None;
+                    self.goal_told = None;
                     self.allowed.clear();
                     self.usage();
                 }
                 Cmd::Load(meta, msgs) => {
                     *self.saved.lock().unwrap() = meta.id.clone();
                     self.meta = *meta;
+                    // A reopened session must not start spending on its own.
+                    let mut g = self.meta.goal.clone();
+                    if let Some(g) = g.as_mut().filter(|g| g.active()) {
+                        g.status = goal::Status::Paused;
+                    }
+                    *self.goal.lock().unwrap() = g;
+                    self.goal_told = None;
                     self.msgs = msgs;
                     self.measured = (0, 0);
                     self.announced = None;
@@ -252,6 +287,7 @@ impl Agent {
         let single: Vec<_> = single.collect();
         self.meta.open.extend(single);
         self.meta.project = Some(ws.project());
+        self.meta.goal = self.goal.lock().unwrap().clone();
         if let Err(e) = session::save(&self.meta, &self.msgs) {
             self.emit(Event::Notice(format!("session not saved: {e:#}")));
         } else {
@@ -278,8 +314,22 @@ impl Agent {
             if let Some(b) = ws.current() {
                 let overview = clip(crate::tools::native::overview(&b), 7000);
                 o.push_str(&format!("\nThe current target is already open. Its overview:\n{overview}"));
+                // The listing above already ends with these.
+                if ws.entries().len() <= 1 {
+                    o.push_str(&crate::tools::native::related(ws, &b));
+                }
             }
             self.announced = Some(key);
+        }
+        if let Some(g) = self.goal.lock().unwrap().as_mut() {
+            // Any answer from the analyst takes a blocked goal up again.
+            if g.status == goal::Status::Blocked {
+                g.status = goal::Status::Active;
+            }
+            if g.active() && self.goal_told.as_ref() != Some(&g.text) {
+                o.push_str(&format!("\n{}", g.brief()));
+                self.goal_told = Some(g.text.clone());
+            }
         }
         if o.trim().is_empty() { text } else { format!("{OPEN}\n{}\n{CLOSE}\n\n{text}", o.trim()) }
     }
@@ -294,9 +344,46 @@ impl Agent {
         self.msgs.push(Msg::User { text });
         self.save();
         let r = self.run(&cancel).await;
+        if r.is_err() || cancel.is_cancelled() {
+            self.pause_goal();
+        }
         self.save();
         self.usage();
         self.emit(Event::TurnEnd { error: r.err().map(|e| e.to_string()), cancelled: cancel.is_cancelled() });
+    }
+
+    fn goal_active(&self) -> bool {
+        self.goal.lock().unwrap().as_ref().is_some_and(Goal::active)
+    }
+
+    /// Stop pursuing the goal until the analyst resumes it.
+    fn pause_goal(&self) {
+        let mut g = self.goal.lock().unwrap();
+        if let Some(g) = g.as_mut().filter(|g| g.active()) {
+            g.status = goal::Status::Paused;
+            self.emit(Event::Goal(g.clone()));
+        }
+    }
+
+    /// The model stopped. True if it was sent back to work on the goal.
+    fn push_on(&mut self, idle: usize) -> bool {
+        if !self.goal_active() {
+            return false;
+        }
+        if idle >= goal::MAX_IDLE {
+            self.emit(Event::Notice(format!(
+                "the model stopped {idle} times in a row without getting on with the goal, so it is paused"
+            )));
+            self.pause_goal();
+            return false;
+        }
+        let nudge = self.goal.lock().unwrap().as_ref().map(Goal::nudge).unwrap_or_default();
+        self.emit(Event::Notice("the goal is not met yet; going on".into()));
+        // Each stretch of work can be undone separately.
+        self.tools.ws.begin_turn();
+        self.msgs.push(Msg::User { text: format!("{OPEN}\n{nudge}\n{CLOSE}") });
+        self.save();
+        true
     }
 
     async fn run(&mut self, cancel: &CancellationToken) -> Result<(), LlmError> {
@@ -310,14 +397,28 @@ impl Agent {
         }
         let mut last_call = (String::new(), 0);
         let mut overflowed = false;
-        for _ in 0..self.max_steps {
+        // A goal gets a longer run, also for the closing words after it is met.
+        let mut limit = self.max_steps;
+        let mut idle = 0;
+        let mut step = 0;
+        loop {
+            if self.goal_active() {
+                limit = self.goal_steps;
+            }
+            if step >= limit {
+                break;
+            }
+            step += 1;
             if self.context() * 10 > self.window * 8 {
                 self.compact(cancel, false).await?;
                 if cancel.is_cancelled() {
                     return Ok(());
                 }
             }
-            let defs = self.tools.defs();
+            let mut defs = self.tools.defs();
+            if self.goal_active() {
+                defs.push(goal::def());
+            }
             let reply = match self.ask(&client, &self.msgs, &defs, cancel, true).await {
                 Err(LlmError::ContextOverflow(e)) if !overflowed => {
                     overflowed = true;
@@ -328,6 +429,9 @@ impl Agent {
                 r => r?,
             };
             self.emit(Event::MessageEnd);
+            if let Some(g) = self.goal.lock().unwrap().as_mut().filter(|g| g.active()) {
+                g.steps += 1;
+            }
             if let Some(u) = reply.usage {
                 let t = &mut self.meta.usage;
                 t.input += u.input;
@@ -352,10 +456,19 @@ impl Agent {
                 Stop::Done => {}
             }
             if calls.is_empty() {
-                if !self.steer() {
-                    return Ok(());
+                if self.steer() {
+                    idle = 0;
+                } else {
+                    idle += 1;
+                    if !self.push_on(idle) {
+                        return Ok(());
+                    }
                 }
                 continue;
+            }
+            // Bookkeeping alone is not work.
+            if calls.iter().any(|c| c.name != goal::TOOL) {
+                idle = 0;
             }
             let mut results = self.run_calls(&calls, cancel).await;
             for (c, out) in calls.iter().zip(&mut results) {
@@ -376,7 +489,9 @@ impl Agent {
             }
             self.steer();
         }
-        self.emit(Event::Notice(format!("paused after {} steps; send any message to continue", self.max_steps)));
+        let how = if self.goal_active() { "/goal resume continues" } else { "send any message to continue" };
+        self.pause_goal();
+        self.emit(Event::Notice(format!("paused after {limit} steps; {how}")));
         Ok(())
     }
 
@@ -424,7 +539,8 @@ impl Agent {
         while i < calls.len() {
             // Changing the target must not race with calls that read it.
             let alone = |c: &crate::llm::Call| {
-                c.name == "open_target" || parse_args(&c.args).is_ok_and(|a| self.tools.risk(&c.name, &a) != Risk::Safe)
+                matches!(c.name.as_str(), "open_target" | "add_to_workspace")
+                    || parse_args(&c.args).is_ok_and(|a| self.tools.risk(&c.name, &a) != Risk::Safe)
             };
             let mut n = 1;
             if !alone(&calls[i]) {
@@ -495,7 +611,14 @@ impl Agent {
         let mut out = match parsed {
             _ if cancel.is_cancelled() => Output::error("cancelled by the user"),
             Err(e) => Output::error(format!("error: {e}")),
-            Ok(a) => self.tools.run(&c.name, a, cancel).await,
+            Ok(a) if c.name == goal::TOOL => self.update_goal(&a),
+            Ok(a) => {
+                let out = self.tools.run(&c.name, a, cancel).await;
+                if let Some(g) = self.goal.lock().unwrap().as_mut() {
+                    g.worked();
+                }
+                out
+            }
         };
         out.text = clip(std::mem::take(&mut out.text), self.max_output);
         let copy = Output {
@@ -508,6 +631,20 @@ impl Agent {
         };
         self.emit(Event::ToolEnd { id: c.id.clone(), out: copy, took: t.elapsed() });
         out
+    }
+
+    fn update_goal(&self, args: &Value) -> Output {
+        let mut g = self.goal.lock().unwrap();
+        // Paused or cleared by the analyst while the model was busy.
+        let Some(g) = g.as_mut().filter(|g| g.active() || g.status == goal::Status::Blocked) else {
+            return Output::error("there is no active goal; the analyst paused or cleared it");
+        };
+        let r = g.update(args);
+        self.emit(Event::Goal(g.clone()));
+        match r {
+            Ok(t) => Output::text(t),
+            Err(e) => Output::error(format!("error: {e}")),
+        }
     }
 
     /// Make room: drop old tool output first, then summarise if that is not enough.
@@ -583,7 +720,9 @@ impl Agent {
         if r.msg.text.trim().is_empty() {
             return Err(LlmError::Other("the model did not produce a summary; the conversation is unchanged".into()));
         }
-        let mut head = format!("{OPEN}\nEarlier messages were replaced by this summary:\n{}\n{CLOSE}", r.msg.text.trim());
+        // The goal is repeated word for word, so it cannot drift with each summary.
+        let goal = self.goal.lock().unwrap().as_ref().filter(|g| g.active()).map(|g| format!("\n\n{}", g.brief()));
+        let mut head = format!("{OPEN}\n{SUMMARY}\n{}{}\n{CLOSE}", r.msg.text.trim(), goal.unwrap_or_default());
         let mut tail = self.msgs.split_off(keep);
         if let Some(Msg::User { text }) = tail.first() {
             head = format!("{head}\n\n{text}");

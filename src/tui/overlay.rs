@@ -372,7 +372,7 @@ impl Confirm {
             buf.set_string(x, a.y, "▔", t.fg(t.err));
         }
         let head = t.fg(t.err).add_modifier(ratatui::style::Modifier::BOLD);
-        buf.set_stringn(a.x + 3, a.y + 1, format!("⚠  {}", self.title), w as usize - 4, head);
+        buf.set_stringn(a.x + 3, a.y + 1, self.title.as_str(), w as usize - 4, head);
         for (i, l) in body.iter().enumerate().take(h as usize - 5) {
             buf.set_line(a.x + 3, a.y + 3 + i as u16, l, w - 5);
         }

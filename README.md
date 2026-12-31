@@ -55,6 +55,8 @@ riven C:\samples\game\bin          # a folder
 riven app.exe core.dll render.dll   # several files
 ```
 
+The agent also opens files by itself. If you give it only `game.exe` and the trail leads to `bin\win64\launcher.dll`, it finds that file on disk, adds it to the workspace and carries on, without asking. It looks in the program's own folder. It does not search your home folder, Downloads or Windows on its own, though it can open any file whose full path it knows.
+
 `/open` adds more at any time. The **Files** view lists the binaries and your code: Enter opens one, `/` filters, and Del removes a binary from the workspace without touching the file. In the Code view, Enter on an imported function continues in the file that implements it, and `b` comes back.
 
 ![The Files view next to a finished rewrite](assets/workspace.svg)

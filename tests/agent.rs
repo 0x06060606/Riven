@@ -416,7 +416,7 @@ async fn tools_read_any_file_of_the_workspace() {
     ])
     .await;
     let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
-    r.tools.ws.add_folder(d.path()).unwrap();
+    r.tools.ws.add_folder(d.path(), true).unwrap();
     r.tools.ws.analyse(|| {});
     r.turn("compare", || Decision::No).await;
     let seen = m.seen.lock().unwrap();
@@ -433,4 +433,164 @@ async fn tools_read_any_file_of_the_workspace() {
     assert!(res[1].starts_with("two.exe"));
     assert!(res[2].contains("no binary named"));
     assert!(res[3].contains("in 2 of 2"), "{}", res[3]);
+}
+
+#[tokio::test]
+async fn the_agent_opens_related_files_by_itself() {
+    let d = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    std::fs::create_dir_all(d.path().join("app/bin/win64")).unwrap();
+    for f in ["app/main.exe", "app/bin/win64/launcher.dll"] {
+        std::fs::copy(&exe, d.path().join(f)).unwrap();
+    }
+    let m = mock(vec![
+        calls(&[("find_binaries", json!({"pattern": "launch*"}))]),
+        calls(&[("add_to_workspace", json!({"paths": ["bin\\win64\\launcher.dll", "missing.dll"]}))]),
+        calls(&[("overview", json!({"file": "launcher.dll"}))]),
+        text("done"),
+        text("again"),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.tools.ws.open(&d.path().join("app/main.exe")).unwrap();
+    r.turn("go on", || panic!("opening a file needs no approval")).await;
+    assert_eq!(r.tools.ws.current().unwrap().img.file_name(), "main.exe", "the target stays");
+    assert_eq!(r.tools.ws.entries().len(), 2);
+    r.turn("next", || Decision::No).await;
+    let seen = m.seen.lock().unwrap();
+    let last = |i: usize| seen[i]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(last(1).contains("launcher.dll") && !last(1).contains("(open)"), "{}", last(1));
+    assert!(last(2).contains("opened launcher.dll") && last(2).contains("missing.dll: not found"), "{}", last(2));
+    assert!(last(3).starts_with("launcher.dll"));
+    assert_eq!(last(4), "next", "the model opened the file itself, so it need not be told again");
+}
+
+fn goal(status: &str, note: &str, list: Value) -> (&'static str, Value) {
+    ("update_goal", json!({"status": status, "note": note, "checklist": list}))
+}
+
+impl Rig {
+    fn set_goal(&self, s: &str) {
+        *self.shared.goal.lock().unwrap() = Some(riven::goal::Goal::new(s));
+    }
+    fn status(&self) -> riven::goal::Status {
+        self.shared.goal.lock().unwrap().as_ref().unwrap().status
+    }
+}
+
+#[tokio::test]
+async fn a_goal_is_pursued_until_it_is_checked_and_met() {
+    use riven::goal::Status;
+    let list = |a: bool, b: bool| json!([{"item": "read it", "done": a}, {"item": "write it", "done": b}]);
+    let m = mock(vec![
+        calls(&[goal("working", "", list(false, false))]),
+        calls(&[("list_dir", json!({"path": "."}))]),
+        text("Milestone reached. Next, you could ask me to write it."), // sent back to work
+        calls(&[goal("done", "wrote it", list(true, false))]),          // an item is open
+        calls(&[goal("done", "wrote it", list(true, true))]),           // has to check first
+        calls(&[("list_dir", json!({"path": "."}))]),
+        calls(&[goal("done", "checked: it is there", list(true, true))]),
+        text("Finished."),
+        text("No goal here."),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.set_goal("write the thing");
+    let ev = r.turn("Goal: write the thing", || Decision::No).await;
+    assert_eq!(error(&ev), None);
+    assert_eq!(r.status(), Status::Done);
+    assert!(said(&ev).ends_with("Finished."));
+    r.turn("and now?", || Decision::No).await;
+    let seen = m.seen.lock().unwrap();
+    assert_eq!(seen.len(), 9);
+    let last = |i: usize| seen[i]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    let offers = |i: usize| seen[i]["tools"].to_string().contains("update_goal");
+    assert!(last(0).contains("Keep working until it is met") && last(0).ends_with("Goal: write the thing"));
+    assert!(last(3).contains("You stopped, but the goal is not closed. Still open: read it; write it"), "{}", last(3));
+    assert!(last(4).contains("1 items are still open"));
+    assert!(last(5).contains("check it first"));
+    assert!(offers(0) && !offers(8), "the tool is only there while a goal is active");
+}
+
+#[tokio::test]
+async fn a_goal_that_stalls_is_paused_instead_of_burning_tokens() {
+    use riven::goal::Status;
+    let m = mock(vec![text("I will."), text("Soon."), calls(&[goal("working", "x", json!([]))]), text("Really."), text("hello")])
+        .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.set_goal("do it");
+    let ev = r.turn("Goal: do it", || Decision::No).await;
+    assert_eq!((error(&ev), r.status()), (None, Status::Paused));
+    // A paused goal leaves ordinary questions alone.
+    assert_eq!(said(&r.turn("hi", || Decision::No).await), "hello");
+    assert_eq!(m.seen.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn a_blocked_goal_waits_and_resumes_with_the_answer() {
+    use riven::goal::Status;
+    let m = mock(vec![
+        calls(&[goal("blocked", "which key?", json!([]))]),
+        text("I need the key."),
+        text("Thanks."),
+        calls(&[goal("blocked", "again", json!([]))]),
+        text("Stuck."),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.set_goal("decrypt it");
+    r.turn("Goal: decrypt it", || Decision::No).await;
+    assert_eq!((r.status(), m.seen.lock().unwrap().len()), (Status::Blocked, 2));
+    r.turn("0x41", || Decision::No).await;
+    // The answer made it active again, so stopping early was not accepted.
+    assert_eq!(m.seen.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn stopping_or_reopening_a_session_pauses_the_goal() {
+    use riven::goal::Status;
+    let m = mock(vec![
+        Step::Hang(vec![json!({"choices": [{"delta": {"content": "work"}}]})]),
+        Step::Http(401, json!({"error": {"message": "no"}})),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.set_goal("a unique goal 91c2");
+    let cancel = CancellationToken::new();
+    r.cmd.send(Cmd::Submit("a unique goal 91c2".into(), cancel.clone())).ok().unwrap();
+    while !matches!(r.ev.recv().await.unwrap(), Event::Text(_)) {}
+    // What a crash at this point would leave on disk.
+    let id = riven::session::list().into_iter().find(|s| s.title.contains("91c2")).unwrap().id;
+    let (meta, msgs) = riven::session::load(&id).unwrap();
+    assert_eq!(meta.goal.as_ref().unwrap().status, Status::Active);
+    cancel.cancel();
+    r.drain(|| Decision::No).await;
+    assert_eq!(r.status(), Status::Paused);
+    *r.shared.goal.lock().unwrap() = None;
+    r.cmd.send(Cmd::Load(Box::new(meta), msgs)).ok().unwrap();
+    while !matches!(r.ev.recv().await.unwrap(), Event::Usage { .. }) {}
+    assert_eq!(r.status(), Status::Paused, "reopening must not start work");
+    // An error pauses as well.
+    r.set_goal("x");
+    assert!(error(&r.turn("go", || Decision::No).await).is_some());
+    assert_eq!(r.status(), Status::Paused);
+}
+
+#[tokio::test]
+async fn the_goal_survives_compaction_word_for_word() {
+    let m = mock(vec![
+        calls(&[("list_dir", json!({"path": "."}))]),
+        calls(&[("list_dir", json!({"path": "."}))]),
+        Step::Http(400, json!({"error": {"message": "x", "code": "context_length_exceeded"}})),
+        text("SUMMARY"),
+        calls(&[goal("blocked", "stop here", json!([]))]),
+        text("ok"),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.set_goal("port every export of core.dll exactly");
+    r.turn("begin", || Decision::No).await;
+    let seen = m.seen.lock().unwrap();
+    let first = seen[4]["messages"][1]["content"].as_str().unwrap();
+    assert!(first.contains("SUMMARY") && first.contains("Goal: port every export of core.dll exactly"), "{first}");
 }

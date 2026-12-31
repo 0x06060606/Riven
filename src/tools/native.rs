@@ -21,6 +21,8 @@ pub fn has(name: &str) -> bool {
 
 pub const NAMES: &[&str] = &[
     "workspace",
+    "find_binaries",
+    "add_to_workspace",
     "search_workspace",
     "mark_rewritten",
     "open_target",
@@ -53,6 +55,18 @@ pub fn defs() -> Vec<ToolDef> {
             "List the binaries in the workspace with their kind, size, function count, rewrite progress and which of the others they import from. Use this first when several files are open.",
             json!({"filter": {"type": "string", "description": "Case-insensitive regex on the path"}}),
             &[],
+        ),
+        def(
+            "find_binaries",
+            "Find executable files on disk around the open ones, whether or not they are open yet. Takes a file name, part of a path, or a pattern such as `*.dll`.",
+            json!({"pattern": {"type": "string"}}),
+            &["pattern"],
+        ),
+        def(
+            "add_to_workspace",
+            "Open more binaries yourself, without asking the analyst. Takes file names, paths as the program itself uses them (`bin\\win64\\launcher.dll`), full paths, folders, or patterns such as `bin/win64/*.dll`. Files are found near the open ones. The current target stays the same; read the new files by passing `file` to the other tools.",
+            json!({"paths": {"type": "array", "items": {"type": "string"}}}),
+            &["paths"],
         ),
         def(
             "search_workspace",
@@ -181,7 +195,9 @@ pub fn defs() -> Vec<ToolDef> {
             &["output", "patches"],
         ),
     ];
-    for d in v.iter_mut().filter(|d| !matches!(d.name.as_str(), "workspace" | "search_workspace" | "open_target")) {
+    for d in v.iter_mut().filter(|d| {
+        !matches!(d.name.as_str(), "workspace" | "find_binaries" | "add_to_workspace" | "search_workspace" | "open_target")
+    }) {
         d.parameters["properties"]["file"] =
             json!({"type": "string", "description": "Binary in the workspace, by name or path. Default: the current target"});
     }
@@ -192,6 +208,8 @@ pub fn run(ws: &Workspace, name: &str, args: &Value) -> Result<Output> {
     let a = Args(args);
     match name {
         "open_target" => return open_target(ws, &a.str("path")?),
+        "add_to_workspace" => return add_to_workspace(ws, args),
+        "find_binaries" => return find_binaries(ws, &a.str("pattern")?),
         "workspace" => return Ok(Output::text(list(ws, regex(&a)?))),
         "search_workspace" => return search_workspace(ws, a),
         // Inline input needs no binary.
@@ -223,15 +241,130 @@ pub fn run(ws: &Workspace, name: &str, args: &Value) -> Result<Output> {
 }
 
 fn open_target(ws: &Workspace, path: &str) -> Result<Output> {
-    let known = ws.pick(Some(path)).ok();
-    let p = known.map_or_else(|| ws.resolve(path), |b| b.img.path.clone());
+    let p = match ws.pick(Some(path)) {
+        Ok(b) => b.img.path.clone(),
+        Err(_) => match &ws.locate(path)[..] {
+            [] => bail!("{path} was not found. Try find_binaries with part of the name, or give the full path."),
+            [p] => p.clone(),
+            v => bail!("`{path}` matches several files; give one of these paths:\n{}", paths(v, 20)),
+        },
+    };
     if p.is_dir() {
-        let n = ws.add_folder(&p)?;
+        let n = ws.add_folder(&p, false)?;
         ws.analyse(|| {});
         return Ok(Output { opened: true, ..Output::text(format!("{n} binaries found\n{}", list(ws, None))) });
     }
     let b = ws.open(&p)?;
-    Ok(Output { opened: true, file: Some(b.img.path.clone()), ..Output::text(overview(&b)) })
+    Ok(Output { opened: true, file: Some(b.img.path.clone()), ..Output::text(format!("{}{}", overview(&b), related(ws, &b))) })
+}
+
+fn paths(v: &[std::path::PathBuf], max: usize) -> String {
+    let mut l: Vec<String> = v.iter().take(max).map(|p| format!("  {}", p.display())).collect();
+    if v.len() > max {
+        l.push(format!("  … {} more", v.len() - max));
+    }
+    l.join("\n")
+}
+
+/// Files a binary refers to that could be added next.
+pub fn related(ws: &Workspace, b: &Binary) -> String {
+    let v = ws.related(b);
+    if v.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nfiles {} refers to that are on disk but not open (add_to_workspace opens them):\n{}\n",
+        b.img.file_name(),
+        paths(&v, 25)
+    )
+}
+
+fn find_binaries(ws: &Workspace, pattern: &str) -> Result<Output> {
+    let v = ws.locate(pattern);
+    let open: HashSet<std::path::PathBuf> = ws.entries().into_iter().map(|e| e.path).collect();
+    let mut o = String::new();
+    for p in v.iter().take(200) {
+        let size = std::fs::metadata(p).map_or(0, |m| m.len());
+        let _ = writeln!(o, "{size:>10}  {}{}", p.display(), if open.contains(p) { "  (open)" } else { "" });
+    }
+    let _ = write!(o, "[{} files{}]", v.len(), if v.len() > 200 { ", 200 shown" } else { "" });
+    if v.is_empty() {
+        o.push_str("\nOnly folders of open programs are searched. list_dir shows any other folder.");
+    }
+    Ok(Output::text(o))
+}
+
+/// Most files one call may open; a folder can be added for more.
+const MAX_ADD: usize = 100;
+
+fn add_to_workspace(ws: &Workspace, args: &Value) -> Result<Output> {
+    use rayon::prelude::*;
+    let want: Vec<String> = match &args["paths"] {
+        Value::Array(v) => v.iter().filter_map(|p| p.as_str().map(String::from)).collect(),
+        Value::String(s) => vec![s.clone()],
+        _ => vec![],
+    };
+    if want.is_empty() {
+        bail!("missing argument `paths`");
+    }
+    let mut o = String::new();
+    let mut files = vec![];
+    let mut added = 0;
+    for w in &want {
+        let v = ws.locate(w);
+        match &v[..] {
+            [] => {
+                let _ =
+                    writeln!(o, "{w}: not found near the open files. Try find_binaries with part of the name, or a full path.");
+            }
+            [d] if d.is_dir() => {
+                let n = ws.add_folder(d, false)?;
+                ws.analyse(|| {});
+                added += n;
+                let _ = writeln!(o, "{}: {n} binaries; call workspace to list them", d.display());
+            }
+            v if v.len() > 1 && !w.contains('*') => {
+                let _ = writeln!(o, "{w}: several files match; name one by its path:\n{}", paths(v, 20));
+            }
+            v => files.extend(v.iter().cloned()),
+        }
+    }
+    files.dedup();
+    if files.len() > MAX_ADD {
+        let _ = writeln!(o, "only the first {MAX_ADD} of {} files were opened; add the folder to open all", files.len());
+        files.truncate(MAX_ADD);
+    }
+    let before = ws.current();
+    let done: Vec<_> = files.par_iter().map(|p| (p, ws.load(p))).collect();
+    for (p, r) in done {
+        let _ = match r {
+            Ok(b) => {
+                added += 1;
+                let ex: Vec<String> = b.img.exports.iter().take(8).map(|e| e.0.clone()).collect();
+                let ex = match b.img.exports.len() {
+                    0 => String::new(),
+                    n => format!("; {n} exports: {}{}", ex.join(", "), if n > 8 { ", …" } else { "" }),
+                };
+                writeln!(
+                    o,
+                    "opened {} ({}): {}, {} functions{ex}",
+                    b.img.file_name(),
+                    p.display(),
+                    b.img.kind,
+                    b.an.functions.len()
+                )
+            }
+            Err(e) => writeln!(o, "{}: {e:#}", p.display()),
+        };
+    }
+    // The first file ever opened has to be the target.
+    if before.is_none()
+        && let Some(b) = ws.ready().first()
+    {
+        ws.target(b.clone());
+    }
+    let _ = write!(o, "[{} binaries in the workspace]", ws.entries().len());
+    Ok(Output { ok: added > 0, opened: added > 0, ..Output::text(o) })
 }
 
 /// (functions rewritten, functions, bytes rewritten, bytes).
@@ -282,6 +415,9 @@ pub fn list(ws: &Workspace, filter: Option<regex::Regex>) -> String {
         let _ = writeln!(o, "… {} more; use a filter", hits.len() - 150);
     }
     let _ = write!(o, "[{} binaries; * is the current target]", all.len());
+    if let Some(b) = ws.current().filter(|_| filter.is_none()) {
+        o.push_str(&related(ws, &b));
+    }
     o
 }
 

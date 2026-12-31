@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use riven::agent::{Agent, Decision, Event};
 use riven::config::{Api, Approval, Config, McpServer, Provider, State};
+use riven::goal::{Goal, Status as GoalStatus};
 use riven::llm::Client;
 use riven::mcp::{Hub, Places, Status};
 use riven::tools::{Tools, Workspace, native};
@@ -69,6 +70,10 @@ enum Command {
         /// Folder to write code to
         #[arg(long, value_name = "DIR")]
         project: Option<PathBuf>,
+        /// Treat the prompt as a goal: keep working until it is met. Exits
+        /// with status 2 if it is not
+        #[arg(long)]
+        goal: bool,
         #[command(flatten)]
         model: ModelArgs,
     },
@@ -188,7 +193,12 @@ async fn run(cli: Cli) -> Result<()> {
             };
             riven::tui::run(cfg, opts).await
         }
-        Some(Command::Run { prompt, target, project, model }) => headless(cfg, prompt, target, project, model).await,
+        Some(Command::Run { prompt, target, project, goal, model }) => {
+            if !headless(cfg, prompt, target, project, goal, model).await? {
+                std::process::exit(2);
+            }
+            Ok(())
+        }
         Some(Command::Analyze { target }) => {
             let b = riven::re::Binary::open(&target)?;
             print!("{}", native::overview(&b));
@@ -230,7 +240,7 @@ fn open_all(ws: &Workspace, targets: &[PathBuf]) -> Result<()> {
     for t in targets {
         let t = start.join(t);
         if t.is_dir() {
-            ws.add_folder(&t)?;
+            ws.add_folder(&t, true)?;
         } else {
             ws.open(&t)?;
         }
@@ -239,7 +249,15 @@ fn open_all(ws: &Workspace, targets: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-async fn headless(cfg: Config, prompt: String, targets: Vec<PathBuf>, project: Option<PathBuf>, m: ModelArgs) -> Result<()> {
+/// False when a goal was set and not met.
+async fn headless(
+    cfg: Config,
+    prompt: String,
+    targets: Vec<PathBuf>,
+    project: Option<PathBuf>,
+    goal: bool,
+    m: ModelArgs,
+) -> Result<bool> {
     let prompt = if prompt == "-" {
         let mut s = String::new();
         std::io::stdin().read_to_string(&mut s)?;
@@ -269,6 +287,9 @@ async fn headless(cfg: Config, prompt: String, targets: Vec<PathBuf>, project: O
         eprintln!("WARNING: {}\n", riven::config::UNRESTRICTED_WARNING);
     }
     agent.set_client(client, window);
+    if goal {
+        *shared.goal.lock().unwrap() = Some(Goal::new(&prompt));
+    }
     let cancel = CancellationToken::new();
     let c = cancel.clone();
     tokio::spawn(async move {
@@ -286,7 +307,7 @@ async fn headless(cfg: Config, prompt: String, targets: Vec<PathBuf>, project: O
             }
             Event::MessageEnd => writeln!(out)?,
             Event::ToolStart { name, args, .. } => eprintln!("→ {name} {args}"),
-            Event::ToolEnd { out, took, .. } if !out.ok => eprintln!("  failed in {took:.0?}: {}", out.text),
+            Event::ToolEnd { out, took, .. } if !out.ok => eprintln!("  failed after {} ms: {}", took.as_millis(), out.text),
             Event::Approve { name, what, reply, .. } => {
                 let what = what.lines().next().unwrap_or_default();
                 let hint = if name.ends_with("_file") { "--allow-edits" } else { "--unrestricted" };
@@ -294,6 +315,10 @@ async fn headless(cfg: Config, prompt: String, targets: Vec<PathBuf>, project: O
                 let _ = reply.send(Decision::No);
             }
             Event::Notice(n) => eprintln!("· {n}"),
+            Event::Goal(g) => {
+                let (done, all) = g.progress();
+                eprintln!("◎ goal {:?}: {done} of {all} items, {} steps. {}", g.status, g.steps, g.note);
+            }
             Event::TurnEnd { error, .. } => {
                 failed = error;
                 break;
@@ -305,7 +330,7 @@ async fn headless(cfg: Config, prompt: String, targets: Vec<PathBuf>, project: O
     mcp.stop().await;
     match failed {
         Some(e) => bail!("{e}"),
-        None => Ok(()),
+        None => Ok(!goal || shared.goal.lock().unwrap().as_ref().is_some_and(|g| g.status == GoalStatus::Done)),
     }
 }
 

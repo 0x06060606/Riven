@@ -12,6 +12,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub enum State {
@@ -38,6 +39,9 @@ impl Entry {
     }
 }
 
+/// When a folder was listed, and what was in it.
+type Listing = (Instant, Arc<Vec<PathBuf>>);
+
 struct Change {
     turn: u64,
     path: PathBuf,
@@ -54,6 +58,10 @@ pub struct Workspace {
     project: RwLock<PathBuf>,
     /// The analyst chose the project folder, so opening folders leaves it alone.
     pinned: AtomicBool,
+    /// The project folder is a folder the analyst opened.
+    from_folder: AtomicBool,
+    /// Executable files near the open ones, by program folder.
+    nearby: Mutex<HashMap<PathBuf, Listing>>,
     changes: Mutex<Vec<Change>>,
     turn: AtomicU64,
     /// Content of files the agent has read or written, by hash.
@@ -222,7 +230,8 @@ impl Workspace {
     }
 
     /// Find the binaries under a folder. They are analysed by [`analyse`](Self::analyse).
-    pub fn add_folder(&self, dir: &Path) -> Result<usize> {
+    /// With `project`, the first such folder also becomes the place code goes.
+    pub fn add_folder(&self, dir: &Path, project: bool) -> Result<usize> {
         let root = normal(&std::path::absolute(dir)?);
         if !root.is_dir() {
             bail!("{} is not a folder", root.display());
@@ -261,8 +270,10 @@ impl Workspace {
         if !f.contains(&root) {
             f.push(root.clone());
         }
-        if f.len() == 1 && !self.pinned.load(Ordering::Relaxed) {
+        let settled = self.pinned.load(Ordering::Relaxed) || self.from_folder.load(Ordering::Relaxed);
+        if project && !settled {
             *self.project.write().unwrap() = root;
+            self.from_folder.store(true, Ordering::Relaxed);
         }
         Ok(n)
     }
@@ -294,6 +305,119 @@ impl Workspace {
         let v = self.entries.read().unwrap();
         let native = v.iter().filter(|e| matches!(e.state, State::Pending) && !e.kind.starts_with("archive"));
         native.max_by_key(|e| (!e.kind.ends_with("DLL") && !e.kind.ends_with("library"), e.size)).map(|e| e.path.clone())
+    }
+
+    // ---- finding files on disk -------------------------------------------------
+
+    /// Folders that belong to the programs being studied.
+    fn program_folders(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self.folders();
+        v.extend(self.entries.read().unwrap().iter().filter_map(|e| program_root(&e.path)));
+        v.sort();
+        v.dedup();
+        // A folder inside another one is covered by it.
+        let all = v.clone();
+        v.retain(|d| !all.iter().any(|o| o != d && d.starts_with(o)));
+        v
+    }
+
+    /// Executable files under a folder, nearest first. Remembered for a while,
+    /// because game folders can hold tens of thousands of files.
+    fn index(&self, dir: &Path) -> Arc<Vec<PathBuf>> {
+        if let Some((at, v)) = self.nearby.lock().unwrap().get(dir)
+            && at.elapsed() < Duration::from_secs(30)
+        {
+            return v.clone();
+        }
+        let mut out = vec![];
+        let mut queue = std::collections::VecDeque::from([(dir.to_path_buf(), 0)]);
+        let mut visited = 0;
+        while let Some((d, depth)) = queue.pop_front() {
+            let mut sub = vec![];
+            walk(&d, 0, &mut visited, &mut |p, _| {
+                if is_executable_name(p) {
+                    out.push(p.to_path_buf());
+                }
+            });
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                if e.file_type().is_ok_and(|t| t.is_dir()) && !n.starts_with('.') && !SKIP.contains(&n.as_ref()) {
+                    sub.push(e.path());
+                }
+            }
+            sub.sort();
+            if depth < 8 && visited < MAX_VISITED {
+                queue.extend(sub.into_iter().map(|s| (s, depth + 1)));
+            }
+        }
+        let v = Arc::new(out);
+        self.nearby.lock().unwrap().insert(dir.into(), (Instant::now(), v.clone()));
+        v
+    }
+
+    /// Find files or folders from a path, a file name, part of a path, or a
+    /// pattern with `*`. Looks where the open binaries live.
+    pub fn locate(&self, what: &str) -> Vec<PathBuf> {
+        let t = what.trim().trim_matches(['"', '`', '\'']);
+        if t.is_empty() {
+            return vec![];
+        }
+        let as_path = PathBuf::from(if cfg!(windows) { t.to_string() } else { t.replace('\\', "/") });
+        let roots = self.program_folders();
+        if !t.contains('*') {
+            let mut bases: Vec<PathBuf> = vec![];
+            if let Some(b) = self.current() {
+                bases.extend(b.img.path.parent().map(Path::to_path_buf));
+            }
+            bases.extend(roots.iter().cloned());
+            bases.push(self.project());
+            if let Some(p) = bases.iter().map(|b| normal(&b.join(&as_path))).find(|p| p.exists()) {
+                return vec![p];
+            }
+        }
+        let low = |s: &str| s.replace('\\', "/").to_lowercase();
+        let want = low(t);
+        let want = want.trim_start_matches("./");
+        let mut out: Vec<PathBuf> = vec![];
+        for r in &roots {
+            for p in self.index(r).iter() {
+                let rel = low(&p.strip_prefix(r).unwrap_or(p).to_string_lossy());
+                let name = rel.rsplit('/').next().unwrap_or(&rel);
+                let hit = if want.contains('*') {
+                    glob(want.as_bytes(), if want.contains('/') { rel.as_bytes() } else { name.as_bytes() })
+                } else {
+                    // `launcher` finds launcher.dll, `win64/launcher.dll` any path ending so.
+                    rel == want || rel.ends_with(&format!("/{want}")) || name.rsplit_once('.').is_some_and(|n| n.0 == want)
+                };
+                if hit && !out.contains(p) {
+                    out.push(p.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Modules a binary imports or names in its strings that exist on disk but
+    /// are not open yet.
+    pub fn related(&self, b: &Binary) -> Vec<PathBuf> {
+        let Some(root) = program_root(&b.img.path) else { return vec![] };
+        let index = self.index(&root);
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let open: Vec<PathBuf> = self.entries.read().unwrap().iter().map(|e| e.path.clone()).collect();
+        let mut wanted: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let base = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).to_lowercase();
+        wanted.extend(b.img.libs.iter().map(|l| base(l.trim_end_matches(" (delay)"))));
+        for s in b.an.strings.iter().filter(|s| (5..520).contains(&s.len)) {
+            let t = b.text(*s);
+            if is_executable_name(Path::new(t.trim())) {
+                wanted.insert(base(t.trim()));
+            }
+        }
+        // Programs often leave the extension to the loader.
+        let mut v: Vec<PathBuf> = index.iter().filter(|p| wanted.contains(&name(p)) && !open.contains(p)).cloned().collect();
+        v.truncate(60);
+        v
     }
 
     // ---- links between binaries ----------------------------------------------
@@ -349,7 +473,7 @@ impl Workspace {
     pub fn has_project(&self) -> bool {
         let p = self.project();
         self.pinned.load(Ordering::Relaxed)
-            || !self.folders.read().unwrap().is_empty()
+            || self.from_folder.load(Ordering::Relaxed)
             || [".git", "Cargo.toml", "package.json", "CMakeLists.txt", "Makefile", "pyproject.toml", "go.mod"]
                 .iter()
                 .any(|f| p.join(f).exists())
@@ -494,6 +618,72 @@ impl Workspace {
     }
 }
 
+fn is_executable_name(p: &Path) -> bool {
+    let Some(n) = p.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return false };
+    let ext = n.rsplit_once('.').map_or("", |x| x.1);
+    matches!(ext, "exe" | "dll" | "sys" | "ocx" | "so" | "dylib" | "node" | "asi" | "pyd" | "efi") || n.contains(".so.")
+}
+
+/// The folder of the program a file belongs to: its own folder, or the one
+/// above it when that is only a `bin/win64`. None for places that are not one
+/// program's, such as a drive, a home folder or the operating system.
+fn program_root(file: &Path) -> Option<PathBuf> {
+    let mut d = file.parent()?;
+    for _ in 0..3 {
+        let n = d.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let inner = [
+            "bin", "bin32", "bin64", "win32", "win64", "x86", "x64", "x86_64", "amd64", "arm64", "lib", "lib64", "linux32",
+            "linux64", "macos",
+        ];
+        match d.parent() {
+            Some(up) if inner.contains(&n.as_str()) && !shared(up) => d = up,
+            _ => break,
+        }
+    }
+    (!shared(d)).then(|| d.to_path_buf())
+}
+
+fn shared(d: &Path) -> bool {
+    if d.parent().is_none() {
+        return true;
+    }
+    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    let is = |p: Option<PathBuf>| p.is_some_and(|p| d == p);
+    let under = |p: &str| d.starts_with(p);
+    let folders = directories::UserDirs::new();
+    let user = |f: fn(&directories::UserDirs) -> Option<&Path>| folders.as_ref().and_then(f).map(Path::to_path_buf);
+    is(home)
+        || is(user(directories::UserDirs::download_dir))
+        || is(user(directories::UserDirs::desktop_dir))
+        || is(user(directories::UserDirs::document_dir))
+        || d == std::env::temp_dir()
+        || std::env::var_os("SystemRoot")
+            .is_some_and(|w| d.to_string_lossy().to_lowercase().starts_with(&w.to_string_lossy().to_lowercase()))
+        || (cfg!(unix)
+            && (["/usr", "/bin", "/lib", "/sbin", "/System", "/Library"].iter().any(|p| under(p)) || d == Path::new("/opt")))
+}
+
+/// `*` matches anything, including separators.
+fn glob(pat: &[u8], s: &[u8]) -> bool {
+    let (mut p, mut i) = (0, 0);
+    // Where to resume after the last `*`: one more byte goes to the star.
+    let mut star = None;
+    while i < s.len() {
+        if pat.get(p) == Some(&b'*') {
+            star = Some((p + 1, i));
+            p += 1;
+        } else if pat.get(p) == Some(&s[i]) {
+            (p, i) = (p + 1, i + 1);
+        } else if let Some((sp, si)) = star {
+            star = Some((sp, si + 1));
+            (p, i) = (sp, si + 1);
+        } else {
+            return false;
+        }
+    }
+    pat[p..].iter().all(|c| *c == b'*')
+}
+
 /// Whether module `o` is the one that import `i` of `user` names.
 fn provides(o: &Binary, i: &Import, user: &Binary) -> bool {
     if !i.lib.is_empty() {
@@ -629,6 +819,57 @@ mod tests {
         assert!(w.is_project_file(&w.resolve("a.rs")));
     }
 
+    #[test]
+    fn files_are_found_from_what_a_binary_would_call_them() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap().join("game");
+        let exe = std::env::current_exe().unwrap();
+        for f in ["game.exe", "bin/win64/launcher.dll", "bin/win64/engine.dll", "mods/a/client.dll", "mods/b/client.dll"] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::copy(&exe, p).unwrap();
+        }
+        let w = Workspace::new(d.path().into());
+        w.open(&root.join("game.exe")).unwrap();
+        let one = |q: &str| {
+            let v = w.locate(q);
+            assert_eq!(v.len(), 1, "{q}: {v:?}");
+            v[0].strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/")
+        };
+        assert_eq!(one(r"bin\win64\launcher.dll"), "bin/win64/launcher.dll");
+        assert_eq!(one("launcher.dll"), "bin/win64/launcher.dll");
+        assert_eq!(one("Engine"), "bin/win64/engine.dll");
+        assert_eq!(one("a/client.dll"), "mods/a/client.dll");
+        assert_eq!(w.locate("client.dll").len(), 2);
+        assert_eq!(w.locate("*.dll").len(), 4);
+        assert!(w.locate("nothing.dll").is_empty());
+        // From inside bin/win64 the rest of the program is still found.
+        w.open(&root.join("bin/win64/launcher.dll")).unwrap();
+        assert_eq!(one("b/client.dll"), "mods/b/client.dll");
+        // What the agent adds does not move the project.
+        let before = w.project();
+        w.add_folder(&root, false).unwrap();
+        assert_eq!(w.project(), before);
+        assert!(!w.has_project());
+    }
+
+    #[test]
+    fn patterns() {
+        let g = |p: &str, s: &str| glob(p.as_bytes(), s.as_bytes());
+        assert!(g("*.dll", "a.dll") && g("bin/*/l*.dll", "bin/win64/launcher.dll") && g("*", "") && g("a*b*c", "aXbXbXc"));
+        assert!(!g("*.dll", "a.dll.bak") && !g("a", "ab") && !g("a*b", "a"));
+        assert!(!g(&"*a".repeat(40), &"a".repeat(39)));
+    }
+
+    #[test]
+    fn home_and_system_folders_are_not_searched() {
+        let home = directories::BaseDirs::new().unwrap().home_dir().to_path_buf();
+        assert_eq!(program_root(&home.join("x.exe")), None);
+        #[cfg(windows)]
+        assert_eq!(program_root(Path::new(r"C:\Windows\System32\notepad.exe")), None);
+        assert_eq!(program_root(&home.join("game/bin/win64/x.dll")), Some(home.join("game")));
+    }
+
     #[cfg(unix)]
     #[test]
     fn links_out_of_the_project_do_not_count() {
@@ -680,7 +921,7 @@ mod tests {
             std::fs::copy(&exe, w.resolve(f)).unwrap();
         }
         std::fs::write(w.resolve("notes.md"), "hello").unwrap();
-        assert_eq!(w.add_folder(&w.project()).unwrap(), 3);
+        assert_eq!(w.add_folder(&w.project(), true).unwrap(), 3);
         assert_eq!(w.progress(), (0, 3));
         w.analyse(|| {});
         assert_eq!(w.progress(), (3, 3));

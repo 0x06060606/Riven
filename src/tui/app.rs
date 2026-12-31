@@ -11,6 +11,7 @@ use super::theme::{THEMES, Theme, by_name, c, mix};
 use super::transcript::{Block, Tool, Transcript, shimmer, title};
 use crate::agent::{Cmd, Event, Shared, visible};
 use crate::config::{self, Config, PRESETS, State};
+use crate::goal::{Goal, Status as GoalStatus};
 use crate::llm::{Client, ModelInfo, Msg, Usage};
 use crate::mcp::Status;
 use crate::re::Binary;
@@ -47,6 +48,7 @@ pub enum Ui {
 }
 
 pub const COMMANDS: &[(&str, &str, &str)] = &[
+    ("goal", "[objective | pause | resume | clear]", "Set an objective and work until it is met"),
     ("open", "<path>", "Open a binary, or a folder of them"),
     ("files", "", "Show the workspace: binaries and code"),
     ("project", "[folder]", "Choose the folder code is written to"),
@@ -299,7 +301,7 @@ impl App {
             for p in &paths {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if p.is_dir() {
-                        return match ws.add_folder(p)? {
+                        return match ws.add_folder(p, true)? {
                             0 => anyhow::bail!("no binaries found in {}; it is the project folder now", p.display()),
                             _ => Ok(()),
                         };
@@ -544,7 +546,10 @@ impl App {
                 Msg::User { text } => {
                     let v = visible(text);
                     if v.is_empty() {
-                        self.say("earlier messages were summarised");
+                        // The rest are reminders Riven sent on its own.
+                        if crate::agent::is_summary(text) {
+                            self.say("earlier messages were summarised");
+                        }
                     } else {
                         self.talk.push(Block::User(v.into()));
                     }
@@ -603,6 +608,10 @@ impl App {
             self.open(here, meta.target.clone().filter(|t| t.exists()));
         }
         self.list_files();
+        if let Some(g) = meta.goal.as_ref().filter(|g| g.status != GoalStatus::Done) {
+            let how = if g.status == GoalStatus::Blocked { "answer it" } else { "/goal resume" };
+            self.say(format!("this session has an unfinished goal: {}. To go on: {how}", g.text));
+        }
         self.toast(format!("resumed: {}", fit(&meta.title, 50)));
         let _ = self.cmd.send(Cmd::Load(Box::new(meta), msgs));
     }
@@ -651,6 +660,74 @@ impl App {
         self.remember();
     }
 
+    /// Send a message of Riven's own making, now or at the next step.
+    fn send(&mut self, text: String) {
+        self.talk.up = 0;
+        if self.work.is_some() {
+            self.shared.inbox.lock().unwrap().push(text);
+        } else {
+            self.talk.push(Block::User(text.clone()));
+            self.start(|t| Cmd::Submit(text, t));
+        }
+    }
+
+    pub fn set_goal(&mut self, g: Option<Goal>) {
+        *self.shared.goal.lock().unwrap() = g;
+    }
+
+    fn goal(&mut self, args: &str) {
+        let now = self.shared.goal.lock().unwrap().clone();
+        let set = |app: &App, s: GoalStatus| {
+            if let Some(g) = app.shared.goal.lock().unwrap().as_mut() {
+                g.status = s;
+            }
+        };
+        match (args, now) {
+            ("", None) => self.input.set("/goal "),
+            ("", Some(g)) => self.talk.push(Block::Text { text: g.report(), live: false }),
+            ("pause" | "resume" | "clear", None) => self.toast("no goal is set"),
+            ("pause", Some(g)) if matches!(g.status, GoalStatus::Active | GoalStatus::Blocked) => {
+                set(self, GoalStatus::Paused);
+                self.tools.ws.tell("The analyst paused the goal. Do not pursue it until they resume it.".into());
+                self.say(if self.work.is_some() {
+                    "goal paused; the current turn ends when the model next stops"
+                } else {
+                    "goal paused"
+                });
+            }
+            ("pause", _) => self.toast("the goal is not running"),
+            ("clear", _) => {
+                *self.shared.goal.lock().unwrap() = None;
+                self.tools.ws.tell("The analyst cleared the goal. It no longer applies.".into());
+                self.say("goal cleared");
+            }
+            ("resume", Some(g)) if g.status == GoalStatus::Done => self.toast("that goal is met; set a new one with /goal"),
+            ("resume", Some(g)) if g.active() && self.work.is_some() => self.toast("already working on it"),
+            (_, _) if self.client.is_none() => {
+                // Keep what was typed until there is a model to send it to.
+                self.input.set(format!("/goal {args}"));
+                self.toast("choose a model first");
+                if self.provider.is_some() { self.pick_model() } else { self.pick_provider() }
+            }
+            ("resume", Some(_)) => {
+                set(self, GoalStatus::Active);
+                self.send("Go on with the goal.".into());
+            }
+            (text, _) => {
+                *self.shared.goal.lock().unwrap() = Some(Goal::new(text));
+                self.send(format!("Goal: {text}"));
+                use config::Approval as A;
+                let mode = *self.shared.approval.read().unwrap();
+                match mode {
+                    A::Ask => self.toast("Riven still asks before writing or running anything; Shift+Tab changes that"),
+                    A::Readonly => self.toast("read-only mode is on, so nothing can be written or run"),
+                    A::Edits | A::Unrestricted => {}
+                }
+                self.remember();
+            }
+        }
+    }
+
     pub fn command(&mut self, name: &str, args: &str) {
         match name {
             "open" if args.is_empty() => self.input.set("/open "),
@@ -672,6 +749,7 @@ impl App {
                     Err(e) => self.fail(format!("{e:#}")),
                 }
             }
+            "goal" => self.goal(args),
             "undo" if self.work.is_some() => self.toast("wait for the current turn, or press Esc to stop it"),
             "undo" => {
                 match self.tools.ws.undo() {
@@ -1060,9 +1138,13 @@ impl App {
                 self.doing("waiting for the model");
                 let free = self.insp.follow && !self.side_focus;
                 if out.opened {
-                    if let Some(b) = self.tools.ws.current() {
+                    // Files added on the side do not take over the view.
+                    if out.file.is_some()
+                        && let Some(b) = self.tools.ws.current()
+                    {
                         self.show(&b);
                     }
+                    self.sync();
                     self.list_files();
                 } else if let Some(p) = out.file.as_ref().filter(|_| free && out.focus.is_some())
                     && let Some(b) = self.tools.ws.ready().into_iter().find(|b| b.img.path == *p)
@@ -1107,6 +1189,18 @@ impl App {
                 self.talk.settle();
                 self.say(s);
             }
+            Event::Goal(g) => match g.status {
+                GoalStatus::Done => {
+                    self.talk.settle();
+                    let took = duration(Duration::from_secs((session::now() - g.started).max(0) as u64));
+                    self.talk.push(Block::Met(format!("Goal met after {} steps, {took} since it was set", g.steps)));
+                }
+                GoalStatus::Blocked => {
+                    self.say(format!("the goal needs you: {}", g.note));
+                    self.bell |= !self.focused;
+                }
+                GoalStatus::Paused | GoalStatus::Active => {}
+            },
             Event::TurnEnd { error, cancelled } => {
                 self.talk.settle();
                 self.approvals.clear();
@@ -1115,8 +1209,9 @@ impl App {
                 if let Some(e) = error {
                     self.fail(e);
                 }
+                let held = self.shared.goal.lock().unwrap().as_ref().is_some_and(|g| g.status == GoalStatus::Paused);
                 if cancelled {
-                    self.say("interrupted");
+                    self.say(if held { "interrupted; the goal is paused, /goal resume continues it" } else { "interrupted" });
                 }
                 // Messages that arrived too late for that turn.
                 let left = std::mem::take(&mut *self.shared.inbox.lock().unwrap()).join("\n\n");
@@ -1704,11 +1799,17 @@ impl App {
 
         // One line for activity and queued messages.
         let queued = self.shared.inbox.lock().unwrap().clone();
-        let status_h = u16::from(self.work.is_some() || self.opening.is_some()) + queued.len().min(3) as u16;
+        let goal = self.shared.goal.lock().unwrap().clone().filter(|g| g.status != GoalStatus::Done);
+        let status_h =
+            u16::from(self.work.is_some() || self.opening.is_some()) + queued.len().min(3) as u16 + u16::from(goal.is_some());
         chat.height = chat.height.saturating_sub(status_h + 1);
         let mut y = chat.bottom();
         let cw = chat_w.saturating_sub(3);
         self.activity(buf, chat.x, &mut y, cw, t, secs);
+        if let Some(g) = &goal {
+            self.goal_line(buf, Rect { x: chat.x, y, width: cw, height: 1 }, g, t);
+            y += 1;
+        }
         for q in queued.iter().take(3) {
             let s = fit(&clean(&q.replace('\n', " ")), cw.saturating_sub(12) as usize);
             buf.set_line(chat.x, y, &Line::from(vec![Span::styled("  ↳ queued  ", t.f()), Span::styled(s, t.d())]), cw);
@@ -1787,7 +1888,7 @@ impl App {
         };
         if *self.shared.approval.read().unwrap() == config::Approval::Unrestricted {
             let badge = t.fg(t.bg).bg(c(t.err)).add_modifier(Modifier::BOLD);
-            right.insert(0, Span::styled(" ⚠ UNRESTRICTED ", badge));
+            right.insert(0, Span::styled(" ! UNRESTRICTED ", badge));
             right.insert(1, Span::raw("  "));
         }
         let rw: usize = right.iter().map(|s| width(&s.content)).sum();
@@ -1810,6 +1911,31 @@ impl App {
         if rw + 8 < r.width as usize {
             buf.set_line(r.right() - rw as u16, r.y, &Line::from(right), rw as u16);
         }
+    }
+
+    fn goal_line(&self, buf: &mut Buffer, r: Rect, g: &Goal, t: &Theme) {
+        let (done, all) = g.progress();
+        let (word, col) = match g.status {
+            GoalStatus::Active => ("", t.accent),
+            GoalStatus::Blocked => (" · needs you", t.warn),
+            _ => (" · paused, /goal resume", t.dim),
+        };
+        let mut tail = vec![];
+        if all > 0 {
+            for i in 0..all.min(12) {
+                let on = i * all.max(12) / 12 < done;
+                let lit = t.ramp_at(i as f32 / all.min(12) as f32);
+                tail.push(Span::styled(if on { "━" } else { "─" }, t.fg(if on { lit } else { t.line })));
+            }
+            tail.push(Span::styled(format!(" {done}/{all}"), t.d()));
+        }
+        tail.push(Span::styled(format!(" · {} steps", g.steps), t.f()));
+        tail.push(Span::styled(word, t.fg(col)));
+        let used: usize = tail.iter().map(|s| width(&s.content)).sum();
+        let text = fit(&clean(&g.text.replace('\n', " ")), (r.width as usize).saturating_sub(used + 7));
+        let mut l = vec![Span::styled("  ◎ ", t.fg(col)), Span::styled(format!("{text}  "), t.t())];
+        l.extend(tail);
+        buf.set_line(r.x, r.y, &Line::from(l), r.width);
     }
 
     fn activity(&self, buf: &mut Buffer, x: u16, y: &mut u16, w: u16, t: &Theme, secs: f32) {
