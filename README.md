@@ -14,7 +14,9 @@
 
 ## Install
 
-You need a recent stable [Rust](https://rustup.rs) toolchain and a C compiler.
+Download the archive for your system from the [releases](https://github.com/0x06060606/Riven/releases) and put `riven` somewhere on your `PATH`. There are builds for Windows (x64), Linux (x64 and arm64, glibc 2.35 or later) and macOS (Apple silicon and Intel). They are not signed, so Windows and macOS may warn about them. `SHA256SUMS` lets you check a download.
+
+To build it yourself you need a recent stable [Rust](https://rustup.rs) toolchain and a C compiler:
 
 ```sh
 cargo install --path .
@@ -214,3 +216,12 @@ cargo run --release --example shot -- out.svg --open app.exe
 ```
 
 The tests run the agent against a scripted provider and drive the real program in a pseudo-terminal. The analysis engine is checked against small programs in `tests/samples`, built from one C file for each platform; `build.sh` there rebuilds them with LLVM. `shot` draws the interface to an SVG, which is how the pictures above were made.
+
+To release a version, set it in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, commit both, and push a tag with the same number:
+
+```sh
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+GitHub then runs all checks, builds every platform and publishes the release. A tag with a suffix, such as `v0.2.0-beta.1`, becomes a pre-release. Starting the Release workflow by hand builds everything without publishing.

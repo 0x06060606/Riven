@@ -221,7 +221,8 @@ pub fn bytes(n: u64) -> String {
     }
 }
 
-/// Subsequence match, scored so that word starts and runs win.
+/// Subsequence match, scored so that word starts and runs win. The query as a
+/// whole word or in one piece beats letters picked from here and there.
 pub fn fuzzy(query: &str, text: &str) -> Option<i32> {
     let mut score = 0;
     let mut prev = ' ';
@@ -238,7 +239,19 @@ pub fn fuzzy(query: &str, text: &str) -> Option<i32> {
         }
         prev = ch;
     }
-    q.peek().is_none().then(|| score * 4 - text.len() as i32 / 4)
+    if q.peek().is_some() {
+        return None;
+    }
+    let (want, text) = (query.trim().to_lowercase(), text.to_lowercase());
+    let whole = match text.find(&want) {
+        _ if want.is_empty() => 0,
+        Some(0) if text.len() == want.len() => 4000,
+        Some(0) => 1000,
+        Some(i) if !text[..i].ends_with(char::is_alphanumeric) => 1000,
+        Some(_) => 500,
+        None => 0,
+    };
+    Some(score * 4 + whole - text.len() as i32 / 4)
 }
 
 #[cfg(test)]
@@ -282,5 +295,10 @@ mod tests {
     fn fuzzy_prefers_word_starts() {
         assert!(fuzzy("cf", "CreateFile") > fuzzy("cf", "abcdef"));
         assert!(fuzzy("xyz", "abc").is_none());
+        let far = "<memchr::memmem::FindIter as core::iter::Iterator>::next";
+        assert!(fuzzy("main", "main") > fuzzy("main", "riven::main"));
+        assert!(fuzzy("main", "riven::main") > fuzzy("main", "domain"));
+        assert!(fuzzy("main", "domain") > fuzzy("main", far) && fuzzy("main", far).is_some());
+        assert!(fuzzy("", "anything").is_some());
     }
 }
