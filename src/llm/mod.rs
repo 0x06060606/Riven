@@ -1,0 +1,451 @@
+//! Talking to anything that speaks the OpenAI API.
+
+pub mod chat;
+pub mod responses;
+pub mod sse;
+
+use crate::config::{Api, Provider};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Call {
+    pub id: String,
+    pub name: String,
+    /// JSON text, exactly as the model wrote it.
+    pub args: String,
+    /// Provider fields that must be sent back, such as Gemini's thought signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Assistant {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Call>,
+    /// `base_url model` that produced this. `replay` is only valid there.
+    #[serde(default)]
+    pub origin: String,
+    /// Opaque reasoning state to return to the same model.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub replay: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "lowercase")]
+pub enum Msg {
+    User { text: String },
+    Assistant(Assistant),
+    Tool { id: String, name: String, content: String, ok: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolDef {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+pub struct Request<'a> {
+    pub system: &'a str,
+    pub msgs: &'a [Msg],
+    pub tools: &'a [ToolDef],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Delta {
+    Text(String),
+    Reasoning(String),
+    /// A tool call is being written; the arguments are not complete yet.
+    CallProgress { name: String, bytes: usize },
+    Retry { attempt: u32, wait: Duration, why: String },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+    /// In US dollars, for providers that report it.
+    #[serde(default)]
+    pub cost: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Done,
+    /// The output limit cut the answer short.
+    Length,
+    Filtered,
+    Cancelled,
+}
+
+#[derive(Debug)]
+pub struct Reply {
+    pub msg: Assistant,
+    pub usage: Option<Usage>,
+    pub stop: Stop,
+}
+
+#[derive(Debug)]
+pub enum LlmError {
+    /// The conversation no longer fits; the caller should compact it.
+    ContextOverflow(String),
+    Other(String),
+}
+
+impl std::fmt::Display for LlmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            LlmError::ContextOverflow(s) | LlmError::Other(s) => f.write_str(s),
+        }
+    }
+}
+impl std::error::Error for LlmError {}
+
+/// Turns decoded stream events into a reply. One per wire format.
+pub trait Accumulate: Send {
+    fn push(&mut self, v: &Value, out: &mut Vec<Delta>) -> Result<(), String>;
+    /// True once the provider said the reply is complete.
+    fn finished(&self) -> bool;
+    fn finish(self: Box<Self>) -> Reply;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub context: Option<usize>,
+}
+
+pub struct Client {
+    http: reqwest::Client,
+    pub provider_id: String,
+    pub provider: Provider,
+    pub model: String,
+    no_stream_options: AtomicBool,
+}
+
+const MAX_ATTEMPTS: u32 = 5;
+/// Local models can spend minutes on a long prompt before the first token.
+const FIRST_BYTE: Duration = Duration::from_secs(600);
+const IDLE: Duration = Duration::from_secs(180);
+
+impl Client {
+    pub fn new(provider_id: &str, provider: Provider, model: String) -> anyhow::Result<Client> {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("riven/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(15))
+            .tcp_nodelay(true)
+            .build()?;
+        Ok(Client { http, provider_id: provider_id.into(), provider, model, no_stream_options: AtomicBool::new(false) })
+    }
+
+    pub fn origin(&self) -> String {
+        format!("{} {}", self.provider.base_url, self.model)
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let base = self.provider.base_url.trim_end_matches('/');
+        let base = base.trim_end_matches("/chat/completions").trim_end_matches("/responses");
+        let mut r = self.http.request(method, format!("{base}{path}"));
+        if !self.provider.query.is_empty() {
+            r = r.query(&self.provider.query);
+        }
+        if let Some(k) = &self.provider.api_key {
+            r = r.bearer_auth(k);
+        }
+        for (k, v) in &self.provider.headers {
+            r = r.header(k, v);
+        }
+        r
+    }
+
+    pub async fn models(&self) -> anyhow::Result<Vec<ModelInfo>> {
+        let r = self.request(reqwest::Method::GET, "/models").timeout(Duration::from_secs(20)).send().await;
+        let r = r.map_err(|e| anyhow::anyhow!("{}", explain(&e, &self.provider.base_url)))?;
+        let status = r.status();
+        let body = r.text().await?;
+        if !status.is_success() {
+            anyhow::bail!("{}", http_error(status.as_u16(), &body, self));
+        }
+        let v: Value = serde_json::from_str(&body)?;
+        let list = v["data"].as_array().or(v["models"].as_array()).or(v.as_array()).cloned().unwrap_or_default();
+        let mut out: Vec<ModelInfo> = list
+            .iter()
+            .filter_map(|m| {
+                let id = m["id"].as_str().or(m["name"].as_str())?.trim_start_matches("models/").to_string();
+                let context = ["context_length", "context_window", "max_model_len", "max_context_length", "max_input_length", "max_input_tokens"]
+                    .iter()
+                    .find_map(|k| m[*k].as_u64())
+                    .or(m["meta"]["n_ctx"].as_u64())
+                    .map(|v| v as usize);
+                Some(ModelInfo { id, context })
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out.dedup_by(|a, b| a.id == b.id);
+        Ok(out)
+    }
+
+    fn body(&self, req: &Request) -> Value {
+        let origin = self.origin();
+        let mut b = match self.provider.api {
+            Api::Chat => chat::body(&self.model, req, &origin, !self.no_stream_options.load(Ordering::Relaxed)),
+            Api::Responses => responses::body(&self.model, req, &origin),
+        };
+        if let Some(t) = self.provider.temperature {
+            b["temperature"] = json!(t);
+        }
+        if let Some(e) = &self.provider.reasoning_effort {
+            match self.provider.api {
+                Api::Chat => b["reasoning_effort"] = json!(e),
+                Api::Responses => b["reasoning"] = json!({"effort": e, "summary": "auto"}),
+            }
+        }
+        if let Some(Value::Object(x)) = &self.provider.extra_body {
+            for (k, v) in x {
+                b[k] = v.clone();
+            }
+        }
+        b
+    }
+
+    /// Run one request. Retries transient failures, but only until the first
+    /// piece of output, so nothing is ever shown twice.
+    pub async fn stream(
+        &self,
+        req: &Request<'_>,
+        cancel: &CancellationToken,
+        mut on: impl FnMut(Delta) + Send,
+    ) -> Result<Reply, LlmError> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut started = false;
+            let mut watch = |d| {
+                started = true;
+                on(d)
+            };
+            let r = self.attempt(req, cancel, &mut watch).await;
+            let (why, after) = match r {
+                Ok(mut r) => {
+                    r.msg.origin = self.origin();
+                    return Ok(r);
+                }
+                Err(Fail::Fatal(e)) => return Err(e),
+                Err(Fail::Transient(e, _)) if started || attempt >= MAX_ATTEMPTS => return Err(LlmError::Other(e)),
+                Err(Fail::Transient(e, after)) => (e, after),
+                Err(Fail::Again) => continue,
+            };
+            let wait = after.unwrap_or(Duration::from_millis(600 << attempt)).min(Duration::from_secs(90));
+            on(Delta::Retry { attempt, wait, why });
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = cancel.cancelled() => return Ok(cancelled()),
+            }
+        }
+    }
+
+    async fn attempt(
+        &self,
+        req: &Request<'_>,
+        cancel: &CancellationToken,
+        on: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<Reply, Fail> {
+        let path = if self.provider.api == Api::Chat { "/chat/completions" } else { "/responses" };
+        let send = self
+            .request(reqwest::Method::POST, path)
+            .header("accept", "text/event-stream")
+            .json(&self.body(req))
+            .send();
+        let resp = tokio::select! {
+            r = tokio::time::timeout(FIRST_BYTE, send) => match r {
+                Err(_) => return Err(Fail::Transient("the provider did not answer in 10 minutes".into(), None)),
+                Ok(Err(e)) => return Err(Fail::Transient(explain(&e, &self.provider.base_url), None)),
+                Ok(Ok(r)) => r,
+            },
+            _ = cancel.cancelled() => return Ok(cancelled()),
+        };
+        let status = resp.status().as_u16();
+        if !resp.status().is_success() {
+            let after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|s| (0.0..3600.0).contains(s))
+                .map(Duration::from_secs_f64);
+            let body = resp.text().await.unwrap_or_default();
+            let low = body.to_lowercase();
+            if status == 400 && low.contains("stream_options") && !self.no_stream_options.swap(true, Ordering::Relaxed) {
+                return Err(Fail::Again);
+            }
+            let msg = http_error(status, &body, self);
+            if is_overflow(status, &low) {
+                return Err(Fail::Fatal(LlmError::ContextOverflow(msg)));
+            }
+            // An exhausted balance is reported as 429 but will not clear by waiting.
+            let quota = low.contains("insufficient_quota") || low.contains("insufficient balance");
+            return Err(if matches!(status, 408 | 409 | 429 | 500..=599) && !quota {
+                Fail::Transient(msg, after)
+            } else {
+                Fail::Fatal(LlmError::Other(msg))
+            });
+        }
+        let mut acc: Box<dyn Accumulate> = match self.provider.api {
+            Api::Chat => Box::new(chat::Acc::default()),
+            Api::Responses => Box::new(responses::Acc::default()),
+        };
+        let is_json =
+            resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|c| c.contains("application/json"));
+        let mut body = resp.bytes_stream();
+        let mut sse = sse::Parser::default();
+        let mut plain = Vec::new();
+        let mut out = Vec::new();
+        let mut first = true;
+        loop {
+            let chunk = tokio::select! {
+                c = tokio::time::timeout(if first { FIRST_BYTE } else { IDLE }, body.next()) => match c {
+                    Err(_) => return Err(Fail::Transient("the provider stopped sending data".into(), None)),
+                    Ok(None) => break,
+                    Ok(Some(Err(e))) => {
+                        return Err(Fail::Transient(format!("connection lost: {}", root(&e)), None));
+                    }
+                    Ok(Some(Ok(c))) => c,
+                },
+                _ = cancel.cancelled() => {
+                    let mut r = acc.finish();
+                    r.stop = Stop::Cancelled;
+                    r.msg.calls.clear(); // possibly cut off mid-argument
+                    r.msg.replay = Value::Null;
+                    return Ok(r);
+                }
+            };
+            first = false;
+            if is_json {
+                plain.extend_from_slice(&chunk);
+                continue;
+            }
+            let mut end = false;
+            for data in sse.push(&chunk) {
+                if data == "[DONE]" {
+                    end = true;
+                    break;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&data) else { continue };
+                acc.push(&v, &mut out).map_err(|e| self.stream_error(e))?;
+                out.drain(..).for_each(&mut *on);
+            }
+            if end {
+                break;
+            }
+        }
+        if is_json {
+            // The server ignored `stream` and answered in one piece.
+            let v: Value = serde_json::from_slice(&plain)
+                .map_err(|e| Fail::Fatal(LlmError::Other(format!("unreadable reply from the provider: {e}"))))?;
+            acc.push(&v, &mut out).map_err(|e| self.stream_error(e))?;
+            out.drain(..).for_each(&mut *on);
+        } else if !acc.finished() {
+            return Err(Fail::Transient("the reply ended before it was complete".into(), None));
+        }
+        Ok(acc.finish())
+    }
+
+    fn stream_error(&self, e: String) -> Fail {
+        let low = e.to_lowercase();
+        if is_overflow(400, &low) {
+            Fail::Fatal(LlmError::ContextOverflow(e))
+        } else if low.contains("overloaded") || low.contains("rate limit") || low.contains("timeout") || low.contains("server_error") {
+            Fail::Transient(e, None)
+        } else {
+            Fail::Fatal(LlmError::Other(e))
+        }
+    }
+}
+
+enum Fail {
+    Transient(String, Option<Duration>),
+    Fatal(LlmError),
+    Again,
+}
+
+fn cancelled() -> Reply {
+    Reply { msg: Assistant::default(), usage: None, stop: Stop::Cancelled }
+}
+
+fn is_overflow(status: u16, low: &str) -> bool {
+    matches!(status, 400 | 413 | 422)
+        && [
+            "context_length_exceeded",
+            "maximum context",
+            "context length",
+            "context window",
+            "context size",
+            "prompt is too long",
+            "too many tokens",
+            "exceeds the maximum number of tokens",
+        ]
+        .iter()
+        .any(|p| low.contains(p))
+}
+
+/// The innermost cause carries the useful part ("connection refused").
+fn root(e: &dyn std::error::Error) -> String {
+    let mut c = e;
+    while let Some(n) = c.source() {
+        c = n;
+    }
+    c.to_string()
+}
+
+fn explain(e: &reqwest::Error, url: &str) -> String {
+    if e.is_connect() && crate::config::is_local(url) {
+        return format!("nothing is listening at {url}. Is the local model server running?");
+    }
+    format!("cannot reach {url}: {}", root(e))
+}
+
+/// Pull the human-readable part out of an error body.
+fn http_error(status: u16, body: &str, c: &Client) -> String {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let v = if v.is_array() { v[0].clone() } else { v };
+    let mut msg = [&v["error"]["message"], &v["message"], &v["detail"], &v["error"]]
+        .iter()
+        .find_map(|m| m.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| body.chars().take(300).collect());
+    // OpenRouter hides the upstream reason one level down.
+    if let Some(raw) = v["error"]["metadata"]["raw"].as_str() {
+        msg = format!("{msg}: {}", raw.chars().take(300).collect::<String>());
+    }
+    let hint = match status {
+        401 | 403 => format!(" (check the API key for `{}`)", c.provider_id),
+        404 => format!(" (is `{}` a model there, and does the base URL end in /v1?)", c.model),
+        _ if msg.to_lowercase().contains("support tools") => " (Riven needs a model with tool calling)".into(),
+        _ => String::new(),
+    };
+    format!("HTTP {status}: {}{hint}", msg.trim())
+}
+
+/// A rough count, used only until the provider reports real usage.
+pub fn estimate_tokens(s: &str) -> usize {
+    s.len().div_ceil(4)
+}
+
+pub fn msg_tokens(m: &Msg) -> usize {
+    8 + match m {
+        Msg::User { text } => estimate_tokens(text),
+        Msg::Assistant(a) => {
+            estimate_tokens(&a.text) + a.calls.iter().map(|c| 12 + estimate_tokens(&c.args)).sum::<usize>()
+        }
+        Msg::Tool { content, .. } => estimate_tokens(content),
+    }
+}

@@ -1,0 +1,66 @@
+[package]
+name = "riven"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "An AI harness for reverse engineering, with a fast terminal UI and a built-in native analysis engine."
+repository = "https://github.com/0x06060606/Riven"
+readme = "README.md"
+keywords = ["reverse-engineering", "ai", "tui", "disassembler", "mcp"]
+categories = ["command-line-utilities", "development-tools::debugging"]
+
+[lib]
+name = "riven"
+path = "src/lib.rs"
+
+[[bin]]
+name = "riven"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+arboard = { version = "3", default-features = false }
+clap = { version = "4", features = ["derive"] }
+cpp_demangle = "0.6"
+crossterm = { version = "0.29", features = ["event-stream"] }
+directories = "6"
+futures-util = "0.3"
+iced-x86 = { version = "1", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
+memchr = "2"
+miniz_oxide = { version = "0.8", features = ["with-alloc"] }
+msvc-demangler = "0.11"
+object = { version = "0.41", default-features = false, features = ["std", "read"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+ratatui = "0.30"
+rayon = "1"
+regex = "1"
+reqwest = { version = "0.13", features = ["json", "stream", "query"] }
+rustc-demangle = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "fs", "net", "signal"] }
+tokio-util = "0.7"
+toml = "1"
+unicode-segmentation = "1"
+unicode-width = "0.2"
+yaxpeax-arch = { version = "0.3", default-features = false }
+yaxpeax-arm = { version = "0.5", default-features = false }
+
+[dev-dependencies]
+portable-pty = "0.9"
+tempfile = "3"
+vt100 = "0.18"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+panic = "unwind"
+
+# Analysis is unusable at opt-level 0, so keep dev builds quick to run too.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3

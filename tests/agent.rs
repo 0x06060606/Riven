@@ -1,0 +1,335 @@
+//! The whole loop against a scripted provider: real HTTP, real tools.
+
+use riven::agent::{Agent, Cmd, Decision, Event, Shared};
+use riven::config::{Api, Approval, Config, McpServer, Provider};
+use riven::llm::{Client, Msg};
+use riven::mcp::{Hub, Places};
+use riven::tools::{Tools, Workspace};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio_util::sync::CancellationToken;
+
+fn home() {
+    static H: OnceLock<tempfile::TempDir> = OnceLock::new();
+    H.get_or_init(|| {
+        let d = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("RIVEN_HOME", d.path()) };
+        d
+    });
+}
+
+enum Step {
+    /// Server-sent events, then close.
+    Sse(Vec<Value>),
+    /// Events, then keep the connection open.
+    Hang(Vec<Value>),
+    Http(u16, Value),
+}
+
+struct Mock {
+    url: String,
+    seen: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn mock(steps: Vec<Step>) -> Mock {
+    home();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let log = seen.clone();
+    tokio::spawn(async move {
+        for s in steps {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let body = loop {
+                let mut b = [0u8; 65536];
+                let n = c.read(&mut b).await.unwrap();
+                buf.extend_from_slice(&b[..n]);
+                let Some(h) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&buf[..h]).to_lowercase();
+                let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |v| v.parse().unwrap());
+                if buf.len() >= h + 4 + len {
+                    break buf[h + 4..].to_vec();
+                }
+            };
+            log.lock().unwrap().push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+            let head = |st: u16, ty: &str| format!("HTTP/1.1 {st} X\r\ncontent-type: {ty}\r\nretry-after: 0\r\nconnection: close\r\n\r\n");
+            match s {
+                Step::Http(st, v) => {
+                    c.write_all(format!("{}{v}", head(st, "application/json")).as_bytes()).await.unwrap();
+                }
+                Step::Sse(ev) | Step::Hang(ev) if ev.is_empty() => drop(ev),
+                Step::Sse(ev) => {
+                    let mut o = head(200, "text/event-stream");
+                    ev.iter().for_each(|e| o.push_str(&format!("data: {e}\n\n")));
+                    o.push_str("data: [DONE]\n\n");
+                    c.write_all(o.as_bytes()).await.unwrap();
+                }
+                Step::Hang(ev) => {
+                    let mut o = head(200, "text/event-stream");
+                    ev.iter().for_each(|e| o.push_str(&format!("data: {e}\n\n")));
+                    c.write_all(o.as_bytes()).await.unwrap();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        drop(c);
+                    });
+                    continue;
+                }
+            }
+            let _ = c.shutdown().await;
+        }
+    });
+    Mock { url, seen }
+}
+
+fn text(s: &str) -> Step {
+    Step::Sse(vec![
+        json!({"choices": [{"delta": {"content": s}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        json!({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 10}}),
+    ])
+}
+
+fn calls(c: &[(&str, Value)]) -> Step {
+    let t: Vec<Value> = c
+        .iter()
+        .enumerate()
+        .map(|(i, (n, a))| json!({"index": i, "id": format!("c{i}"), "type": "function", "function": {"name": n, "arguments": a.to_string()}}))
+        .collect();
+    Step::Sse(vec![
+        json!({"choices": [{"delta": {"tool_calls": t}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    ])
+}
+
+struct Rig {
+    cmd: UnboundedSender<Cmd>,
+    ev: UnboundedReceiver<Event>,
+    shared: Shared,
+    tools: Arc<Tools>,
+}
+
+async fn rig(m: &Mock, window: usize, mcp: BTreeMap<String, McpServer>, api: Api) -> Rig {
+    let hub = Hub::start(&mcp, Places::default());
+    let tools = Arc::new(Tools { ws: Arc::new(Workspace::default()), mcp: hub, cwd: std::env::temp_dir() });
+    let (tx, ev) = unbounded_channel();
+    let (mut a, shared) = Agent::new(&Config::default(), tools.clone(), tx);
+    let p = Provider { base_url: m.url.clone(), api, ..Default::default() };
+    a.set_client(Arc::new(Client::new("mock", p, "m".into()).unwrap()), window);
+    let (cmd, rx) = unbounded_channel();
+    tokio::spawn(a.serve(rx));
+    Rig { cmd, ev, shared, tools }
+}
+
+impl Rig {
+    /// Submit and collect events to the end of the turn.
+    async fn turn(&mut self, s: &str, decide: fn() -> Decision) -> Vec<Event> {
+        self.cmd.send(Cmd::Submit(s.into(), CancellationToken::new())).unwrap_or_else(|_| panic!("agent gone"));
+        self.drain(decide).await
+    }
+    async fn drain(&mut self, decide: fn() -> Decision) -> Vec<Event> {
+        let mut out = vec![];
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(20), self.ev.recv()).await.expect("stuck").unwrap();
+            match e {
+                Event::Approve { reply, .. } => drop(reply.send(decide())),
+                Event::TurnEnd { .. } => {
+                    out.push(e);
+                    return out;
+                }
+                e => out.push(e),
+            }
+        }
+    }
+}
+
+fn said(ev: &[Event]) -> String {
+    ev.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect()
+}
+
+fn error(ev: &[Event]) -> Option<String> {
+    let Some(Event::TurnEnd { error, .. }) = ev.last() else { panic!() };
+    error.clone()
+}
+
+#[tokio::test]
+async fn investigates_a_real_binary() {
+    let exe = std::env::current_exe().unwrap();
+    let m = mock(vec![
+        calls(&[("open_target", json!({"path": exe}))]),
+        calls(&[("functions", json!({"limit": 5})), ("strings", json!({"filter": "riven", "limit": 3})), ("nonsense", json!({}))]),
+        text("Done: 0x1000."),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    let ev = r.turn("what is this?", || Decision::No).await;
+    assert_eq!(error(&ev), None);
+    assert_eq!(said(&ev), "Done: 0x1000.");
+    assert!(r.tools.ws.current().unwrap().an.functions.len() > 100);
+    let seen = m.seen.lock().unwrap();
+    let last = seen[2]["messages"].as_array().unwrap();
+    let results: Vec<&Value> = last.iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(results.len(), 4);
+    assert!(results[0]["content"].as_str().unwrap().contains("sections"));
+    assert_eq!(results[1]["tool_call_id"], "c0");
+    assert!(results[3]["content"].as_str().unwrap().contains("no tool named"));
+}
+
+#[tokio::test]
+async fn retries_then_succeeds() {
+    let m = mock(vec![
+        Step::Http(429, json!({"error": {"message": "slow down"}})),
+        Step::Http(400, json!({"error": {"message": "unknown field stream_options"}})),
+        Step::Sse(vec![json!({"choices": [{"delta": {}}]})]), // cut off before any output
+        text("ok"),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    let ev = r.turn("hi", || Decision::No).await;
+    assert_eq!((error(&ev), said(&ev).as_str()), (None, "ok"));
+    let seen = m.seen.lock().unwrap();
+    assert!(seen[1].get("stream_options").is_some() && seen[2].get("stream_options").is_none());
+}
+
+#[tokio::test]
+async fn fatal_errors_are_explained_once() {
+    let m = mock(vec![Step::Http(401, json!({"error": {"message": "bad key"}}))]).await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    let e = error(&r.turn("hi", || Decision::No).await).unwrap();
+    assert!(e.contains("bad key") && e.contains("API key"), "{e}");
+}
+
+#[tokio::test]
+async fn cancel_keeps_partial_text_and_a_valid_history() {
+    let m = mock(vec![Step::Hang(vec![json!({"choices": [{"delta": {"content": "partial"}}]})]), text("again")]).await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    let cancel = CancellationToken::new();
+    r.cmd.send(Cmd::Submit("go".into(), cancel.clone())).ok().unwrap();
+    while !matches!(r.ev.recv().await.unwrap(), Event::Text(_)) {}
+    cancel.cancel();
+    let ev = r.drain(|| Decision::No).await;
+    assert!(matches!(ev.last(), Some(Event::TurnEnd { cancelled: true, error: None })));
+    assert_eq!(said(&r.turn("go on", || Decision::No).await), "again");
+    let seen = m.seen.lock().unwrap();
+    let roles: Vec<&str> = seen[1]["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "user"]);
+}
+
+#[tokio::test]
+async fn nothing_runs_without_approval() {
+    let f = std::env::temp_dir().join(format!("riven-approval-{}", std::process::id()));
+    let write = || calls(&[("write_file", json!({"path": f, "content": "x"}))]);
+    let m = mock(vec![write(), text("a"), write(), text("b"), write(), text("c"), write(), text("d")]).await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.turn("1", || Decision::No).await;
+    assert!(!f.exists());
+    *r.shared.approval.write().unwrap() = Approval::Readonly;
+    r.turn("2", || panic!("must not ask")).await;
+    assert!(!f.exists());
+    *r.shared.approval.write().unwrap() = Approval::Ask;
+    r.turn("3", || Decision::Always).await;
+    assert!(f.exists());
+    std::fs::remove_file(&f).unwrap();
+    r.turn("4", || panic!("must remember")).await;
+    assert!(f.exists());
+    std::fs::remove_file(&f).unwrap();
+}
+
+#[tokio::test]
+async fn overflow_compacts_and_continues() {
+    let m = mock(vec![
+        text("one"),
+        text("two"),
+        Step::Http(400, json!({"error": {"message": "x", "code": "context_length_exceeded"}})),
+        text("SUMMARY"),
+        text("three"),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.turn("a", || Decision::No).await;
+    r.turn("b", || Decision::No).await;
+    let ev = r.turn("c", || Decision::No).await;
+    assert_eq!((error(&ev), said(&ev).as_str()), (None, "three"));
+    let seen = m.seen.lock().unwrap();
+    let first = seen[4]["messages"][1]["content"].as_str().unwrap();
+    assert!(first.contains("SUMMARY"), "{first}");
+}
+
+#[tokio::test]
+async fn messages_typed_during_a_turn_are_delivered() {
+    let m = mock(vec![calls(&[("list_dir", json!({}))]), text("ok")]).await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.shared.inbox.lock().unwrap().push("also this".into());
+    let ev = r.turn("first", || Decision::No).await;
+    assert!(ev.iter().any(|e| matches!(e, Event::Steered(t) if t == "also this")));
+    let seen = m.seen.lock().unwrap();
+    assert_eq!(seen[1]["messages"].as_array().unwrap().last().unwrap()["content"], "also this");
+}
+
+#[tokio::test]
+async fn sessions_round_trip() {
+    let m = mock(vec![text("hello")]).await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.turn("a unique title 7f3a", || Decision::No).await;
+    let s = riven::session::list().into_iter().find(|s| s.title.contains("7f3a")).unwrap();
+    let (meta, msgs) = riven::session::load(&s.id).unwrap();
+    assert_eq!(meta.model, "m");
+    assert!(matches!(&msgs[1], Msg::Assistant(a) if a.text == "hello"));
+    assert!(riven::session::load("../x").is_err());
+}
+
+#[tokio::test]
+async fn responses_api_tool_loop() {
+    let call = json!({"type": "function_call", "call_id": "k", "name": "list_dir", "arguments": "{}"});
+    let done = json!({"type": "response.completed", "response": {"usage": {"input_tokens": 5, "output_tokens": 5}}});
+    let m = mock(vec![
+        Step::Sse(vec![json!({"type": "response.output_item.done", "item": call}), done.clone()]),
+        Step::Sse(vec![json!({"type": "response.output_text.delta", "delta": "fin"}), done]),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Responses).await;
+    assert_eq!(said(&r.turn("x", || Decision::No).await), "fin");
+    let seen = m.seen.lock().unwrap();
+    let input = seen[1]["input"].as_array().unwrap();
+    assert_eq!((input[1]["type"].as_str(), input[2]["type"].as_str()), (Some("function_call"), Some("function_call_output")));
+}
+
+#[tokio::test]
+async fn large_mcp_catalogues_go_through_search() {
+    let ok = |id: u64, r: Value| Step::Http(200, json!({"jsonrpc": "2.0", "id": id, "result": r}));
+    let tools: Vec<Value> = (0..50)
+        .map(|i| json!({"name": format!("tool_{i}"), "description": if i == 7 { "decompile firmware" } else { "other" },
+            "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": i == 7}}))
+        .collect();
+    let srv = mock(vec![
+        ok(1, json!({"capabilities": {"tools": {}}})),
+        Step::Http(202, json!(null)),
+        ok(2, json!({"tools": tools})),
+        ok(3, json!({"content": [{"type": "text", "text": "pseudocode"}]})),
+    ])
+    .await;
+    let m = mock(vec![
+        calls(&[("mcp_search", json!({"query": "decompile firmware"}))]),
+        calls(&[("mcp_call", json!({"name": "big__tool_7", "arguments": {"a": 1}}))]),
+        calls(&[("mcp_call", json!({"name": "big__tool_8", "arguments": {}}))]),
+        text("ok"),
+    ])
+    .await;
+    let cfg = BTreeMap::from([("big".to_string(), McpServer { url: Some(srv.url.clone()), ..Default::default() })]);
+    let mut r = rig(&m, 100_000, cfg, Api::Chat).await;
+    let ev = r.turn("x", || Decision::No).await;
+    assert_eq!(error(&ev), None);
+    let seen = m.seen.lock().unwrap();
+    let names: Vec<&str> = seen[0]["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+    assert!(names.contains(&"mcp_search") && !names.iter().any(|n| n.starts_with("big__")));
+    let res = |i: usize| seen[i]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(res(1).starts_with("big__tool_7"));
+    assert_eq!(res(2), "pseudocode");
+    assert!(res(3).contains("declined"), "tools not marked read-only need approval");
+    assert_eq!(srv.seen.lock().unwrap()[3]["params"]["name"], "tool_7");
+}
