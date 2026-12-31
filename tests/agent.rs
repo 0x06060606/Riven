@@ -1263,3 +1263,26 @@ async fn screenshots_follow_the_results_and_old_ones_go() {
     assert_eq!(roles, ["assistant", "tool", "tool", "user"]);
     assert!(seen[1]["messages"].to_string().contains("older screenshot removed"));
 }
+
+#[tokio::test]
+async fn compacting_does_not_change_the_size_of_the_model() {
+    let long = |c: &str| text(&c.repeat(400));
+    let m = mock(vec![long("one "), long("two "), text("SUMMARY"), text("three"), text("SUMMARY"), text("four")]).await;
+    let mut r = rig(&m, 900_000, BTreeMap::new(), Api::Chat).await;
+    let sizes = |ev: &[Event]| -> Vec<usize> {
+        ev.iter().filter_map(|e| if let Event::Usage { window, .. } = e { Some(*window) } else { None }).collect()
+    };
+    let mut seen = vec![];
+    for step in ["a", "b", "/compact", "c", "/compact", "d"] {
+        if step == "/compact" {
+            r.cmd.send(Cmd::Compact(CancellationToken::new())).ok().unwrap();
+            let ev = r.drain(|| Decision::No).await;
+            assert_eq!(error(&ev), None);
+            assert!(ev.iter().any(|e| matches!(e, Event::Notice(n) if n.contains("compacted"))));
+            seen.extend(sizes(&ev));
+        } else {
+            seen.extend(sizes(&r.turn(step, || Decision::No).await));
+        }
+    }
+    assert!(seen.len() > 6 && seen.iter().all(|n| *n == 900_000), "{seen:?}");
+}

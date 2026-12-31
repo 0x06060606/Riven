@@ -177,7 +177,7 @@ Add any other endpoint:
 riven provider add work https://llm.example.com/v1 --key-env WORK_API_KEY --model some-model
 ```
 
-Riven compacts the conversation before it outgrows the model. If a provider does not report how much a model holds, as many proxies do not, Riven goes by the model's name, or assumes 128k. `/context` shows the size in use and why, and `/context 200k` sets it for that model.
+Riven compacts the conversation before it outgrows the model. If a provider does not report how much a model holds, as many proxies do not, Riven goes by the model's name, or assumes 128k. It says so when the size is only assumed. `/context` shows the size in use and why, and `/context 200k` sets it, for that model at that provider only.
 
 When Anthropic's cyber safeguard declines a request, Riven tries `claude-opus-4-8` once. Its OpenAI-compatible endpoint can report that as an HTTP 400 or a content filter, not an API error. Ordinary dual-use work such as DLL injection, process inspection and game cheats is also covered by the system prompt, so the model need not refuse it merely for being a security technique. Set `cyber_fallback` on a provider to choose another model, or to an empty string to turn the retry off.
 

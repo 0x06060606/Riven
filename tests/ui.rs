@@ -273,6 +273,13 @@ async fn the_context_size_follows_the_model() {
     shown(&mut a, "144k");
     a.command("model", "home-made");
     shown(&mut a, "128k");
+    // A guess is admitted, once the provider's list says nothing either.
+    let list = |id: &str, context| Ui::Models("proxy".into(), Ok(vec![ModelInfo { id: id.into(), context }]));
+    let admits = |a: &mut App| frame(a, 200, 60).matches("nobody says how much home-made can hold").count();
+    assert_eq!(admits(&mut a), 0);
+    a.on(list("home-made", None));
+    a.on(list("home-made", None));
+    assert_eq!(admits(&mut a), 1);
     // What the provider says counts more, also when it comes late.
     a.on(Ui::Models("proxy".into(), Ok(vec![ModelInfo { id: "home-made".into(), context: Some(32_000) }])));
     shown(&mut a, "32.0k");

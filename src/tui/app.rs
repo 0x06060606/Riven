@@ -160,6 +160,8 @@ pub struct App {
     provider: Option<String>,
     client: Option<Arc<Client>>,
     window: usize,
+    /// The model whose size the analyst was told is a guess.
+    guessed: Option<String>,
     usage: Usage,
     context: usize,
     work: Option<Work>,
@@ -227,6 +229,7 @@ impl App {
             provider: None,
             client: None,
             window: crate::agent::DEFAULT_CONTEXT,
+            guessed: None,
             usage: Usage::default(),
             context: 0,
             work: None,
@@ -473,6 +476,10 @@ impl App {
         };
         self.client = Some(cl);
         self.switch();
+        // Otherwise the provider's list is still on its way.
+        if !self.models.is_empty() {
+            self.admit_guess();
+        }
         self.state.provider = Some(id);
         self.state.model = Some(model.into());
         self.remember();
@@ -480,18 +487,35 @@ impl App {
 
     /// The context window of the chosen model, and how that is known.
     fn find_window(&self, c: &Client) -> (usize, &'static str) {
+        self.known_size(c).unwrap_or((crate::agent::DEFAULT_CONTEXT, "a guess; the provider reports none"))
+    }
+
+    fn known_size(&self, c: &Client) -> Option<(usize, &'static str)> {
         let listed = || self.models.iter().find(|m| m.id == c.model).and_then(|m| m.context);
         if let Some(n) = self.state.context(&c.provider_id, &c.model) {
-            (n, "set with /context")
+            Some((n, "set with /context"))
         } else if let Some(n) = c.provider.context {
-            (n, "from config.toml")
+            Some((n, "from config.toml"))
         } else if let Some(n) = listed() {
-            (n, "reported by the provider")
-        } else if let Some(n) = crate::known_window(&c.model) {
-            (n, "the usual size of this model; the provider reports none")
+            Some((n, "reported by the provider"))
         } else {
-            (crate::agent::DEFAULT_CONTEXT, "a guess; the provider reports none")
+            crate::known_window(&c.model).map(|n| (n, "the usual size of this model; the provider reports none"))
         }
+    }
+
+    /// A guess that is too small makes Riven compact far too early, so say that
+    /// it is one. Sizes set for another model do not carry over.
+    fn admit_guess(&mut self) {
+        let Some(c) = self.client.clone() else { return };
+        if self.known_size(&c).is_some() || self.guessed.as_ref() == Some(&c.model) {
+            return;
+        }
+        self.guessed = Some(c.model.clone());
+        self.say(format!(
+            "nobody says how much {} can hold, so Riven assumes {} tokens and compacts before that. If it holds more, set it, such as /context 1M",
+            c.model,
+            count(crate::agent::DEFAULT_CONTEXT as u64)
+        ));
     }
 
     /// Hand the chosen client to the agent, also in the middle of a turn.
@@ -1162,6 +1186,7 @@ impl App {
                     }
                     Err(e) => self.toast(e),
                 }
+                self.admit_guess();
             }
             Ui::Models(..) => {}
             Ui::Local(v) => {

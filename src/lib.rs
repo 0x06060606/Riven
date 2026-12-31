@@ -30,6 +30,8 @@ pub fn pick_model(cfg: &Config, state: &State, id: &str, p: &Provider, cli: Opti
 /// such as proxies. Where plans or sources differ, this is the smaller size. The
 /// first match counts.
 const WINDOWS: &[(&str, usize)] = &[
+    ("abliterated-model-large-flash", 1_000_000),
+    ("arlen-1", 1_000_000),
     ("claude-fable-", 1_000_000),
     ("claude-mythos-", 1_000_000),
     ("claude-opus-5", 1_000_000),
@@ -90,6 +92,7 @@ mod tests {
         assert_eq!(known_window("claude-opus-4-5-20251101"), Some(200_000));
         assert_eq!(known_window("claude-opus-4-6-thinking"), Some(200_000));
         assert_eq!(known_window("gpt-6.2-sol"), Some(272_000));
+        assert_eq!(known_window("arlen-1"), Some(1_000_000));
         assert_eq!(known_window("my-own-model"), None);
     }
 }
