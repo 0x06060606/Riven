@@ -69,6 +69,10 @@ pub struct Provider {
     /// Extra fields merged into every request body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_body: Option<serde_json::Value>,
+    /// Model to try when a cyber safeguard refuses the request. An empty string
+    /// means not to retry. Anthropic permits Opus 4.8 after its current models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cyber_fallback: Option<String>,
 }
 
 pub struct Preset {

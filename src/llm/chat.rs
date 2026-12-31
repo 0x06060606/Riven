@@ -286,6 +286,7 @@ impl Accumulate for Acc {
                 _ => Stop::Done,
             },
             usage: self.usage,
+            served_by: None,
             msg: Assistant {
                 text: self.text,
                 reasoning: self.reasoning,

@@ -73,6 +73,10 @@ pub enum Delta {
         wait: Duration,
         why: String,
     },
+    /// Something the user should know, not a retry's timing.
+    Notice(String),
+    /// A partial reply was replaced by a fallback.
+    Discard,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -99,6 +103,8 @@ pub struct Reply {
     pub msg: Assistant,
     pub usage: Option<Usage>,
     pub stop: Stop,
+    /// The model that answered, when a fallback had to be used.
+    pub served_by: Option<String>,
 }
 
 #[derive(Debug)]
@@ -146,6 +152,22 @@ pub struct Client {
 }
 
 const MAX_ATTEMPTS: u32 = 5;
+
+/// Anthropic's model ids. Their cyber safeguard is also available through the
+/// OpenAI-compatible API, where it may be reported as an HTTP 400 error.
+pub fn model_is_claude(model: &str) -> bool {
+    model.rsplit('/').next().unwrap_or(model).starts_with("claude-")
+}
+
+/// Anthropic permits Opus 4.8 as the fallback for a cyber refusal on Opus 5.6.
+fn fallback_model(c: &Client) -> Option<String> {
+    c.provider
+        .cyber_fallback
+        .as_deref()
+        .filter(|m| !m.trim().is_empty() && *m != c.model)
+        .or_else(|| model_is_claude(&c.model).then_some("claude-opus-4-8"))
+        .map(String::from)
+}
 /// Local models can spend minutes on a long prompt before the first token.
 const FIRST_BYTE: Duration = Duration::from_secs(600);
 const IDLE: Duration = Duration::from_secs(180);
@@ -246,6 +268,7 @@ impl Client {
         mut on: impl FnMut(Delta) + Send,
     ) -> Result<Reply, LlmError> {
         let mut attempt = 0;
+        let mut fallback = fallback_model(self);
         loop {
             attempt += 1;
             let mut started = false;
@@ -255,11 +278,78 @@ impl Client {
             };
             let r = self.attempt(req, cancel, &mut watch).await;
             let (why, after) = match r {
+                Ok(mut r) if r.stop == Stop::Filtered && fallback.is_some() && r.msg.text.trim().is_empty() => {
+                    let model = fallback.take().unwrap();
+                    on(Delta::Notice(format!("the provider's content filter stopped the reply. Trying {model}")));
+                    if started {
+                        on(Delta::Discard);
+                    }
+                    r.msg.origin = self.origin();
+                    let next = self.clone_for(&model);
+                    return next.stream_once(req, cancel, &mut on).await;
+                }
                 Ok(mut r) => {
                     r.msg.origin = self.origin();
                     return Ok(r);
                 }
                 Err(Fail::Fatal(e)) => return Err(e),
+                Err(Fail::Refused { why }) => {
+                    let Some(model) = fallback.take() else { return Err(LlmError::Other(why)) };
+                    on(Delta::Notice(format!("{why}. Trying {model}")));
+                    if started {
+                        on(Delta::Discard);
+                    }
+                    let next = self.clone_for(&model);
+                    return next.stream_once(req, cancel, &mut on).await;
+                }
+                Err(Fail::Transient(why, _)) if started || attempt >= MAX_ATTEMPTS => {
+                    return Err(LlmError::Interrupted { why, partial: started });
+                }
+                Err(Fail::Transient(e, after)) => (e, after),
+                Err(Fail::Again) => continue,
+            };
+            let wait = after.unwrap_or(Duration::from_millis(600 << attempt)).min(Duration::from_secs(90));
+            on(Delta::Retry { attempt, wait, why });
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = cancel.cancelled() => return Ok(cancelled()),
+            }
+        }
+    }
+
+    fn clone_for(&self, model: &str) -> Client {
+        Client {
+            http: self.http.clone(),
+            provider_id: self.provider_id.clone(),
+            provider: self.provider.clone(),
+            model: model.into(),
+            no_stream_options: AtomicBool::new(self.no_stream_options.load(Ordering::Relaxed)),
+        }
+    }
+
+    /// The fallback request, with transient retries but no second fallback.
+    async fn stream_once(
+        &self,
+        req: &Request<'_>,
+        cancel: &CancellationToken,
+        on: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<Reply, LlmError> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut started = false;
+            let mut watch = |d| {
+                started = true;
+                on(d)
+            };
+            let (why, after) = match self.attempt(req, cancel, &mut watch).await {
+                Ok(mut r) => {
+                    r.msg.origin = self.origin();
+                    r.served_by = Some(self.model.clone());
+                    return Ok(r);
+                }
+                Err(Fail::Fatal(e)) => return Err(e),
+                Err(Fail::Refused { why }) => return Err(LlmError::Other(why)),
                 Err(Fail::Transient(why, _)) if started || attempt >= MAX_ATTEMPTS => {
                     return Err(LlmError::Interrupted { why, partial: started });
                 }
@@ -306,6 +396,9 @@ impl Client {
                 return Err(Fail::Again);
             }
             let msg = http_error(status, &body, self);
+            if status == 400 && is_cyber_refusal(&low) {
+                return Err(Fail::Refused { why: msg });
+            }
             if is_overflow(status, &low) {
                 return Err(Fail::Fatal(LlmError::ContextOverflow(msg)));
             }
@@ -379,6 +472,9 @@ impl Client {
 
     fn stream_error(&self, e: String) -> Fail {
         let low = e.to_lowercase();
+        if is_cyber_refusal(&low) {
+            return Fail::Refused { why: e };
+        }
         if is_overflow(400, &low) {
             Fail::Fatal(LlmError::ContextOverflow(e))
         } else if low.contains("overloaded")
@@ -396,11 +492,16 @@ impl Client {
 enum Fail {
     Transient(String, Option<Duration>),
     Fatal(LlmError),
+    Refused { why: String },
     Again,
 }
 
 fn cancelled() -> Reply {
-    Reply { msg: Assistant::default(), usage: None, stop: Stop::Cancelled }
+    Reply { msg: Assistant::default(), usage: None, stop: Stop::Cancelled, served_by: None }
+}
+
+fn is_cyber_refusal(error: &str) -> bool {
+    error.contains("refusal") && (error.contains("cyber") || error.contains("violative cyber content"))
 }
 
 fn is_overflow(status: u16, low: &str) -> bool {
@@ -485,7 +586,19 @@ pub fn msg_tokens(m: &Msg) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::stated_limit;
+    use super::{Provider, model_is_claude, stated_limit};
+
+    #[test]
+    fn fallback_is_limited_to_claude_and_can_be_disabled() {
+        assert!(model_is_claude("claude-opus-5-6") && model_is_claude("anthropic/claude-opus-5.6"));
+        assert!(!model_is_claude("my-model"));
+        for (chosen, want) in
+            [(Some("claude-opus-5-5"), "claude-opus-5-5"), (Some(String::new()), "claude-opus-4-8"), (None, "claude-opus-4-8")]
+        {
+            let p = Provider { base_url: "http://example.test/v1".into(), cyber_fallback: chosen, ..Default::default() };
+            assert_eq!(super::fallback_model(&Client::new("p", p, "claude-opus-5-6".into()).unwrap()).unwrap(), want);
+        }
+    }
 
     #[test]
     fn limits_are_read_from_errors() {

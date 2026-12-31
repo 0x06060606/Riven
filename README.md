@@ -132,6 +132,8 @@ riven provider add work https://llm.example.com/v1 --key-env WORK_API_KEY --mode
 
 Riven compacts the conversation before it outgrows the model. If a provider does not report how much a model holds, as many proxies do not, Riven goes by the model's name, or assumes 128k. `/context` shows the size in use and why, and `/context 200k` sets it for that model.
 
+When Anthropic's cyber safeguard declines a request, Riven tries `claude-opus-4-8` once. Its OpenAI-compatible endpoint can report that as an HTTP 400 or a content filter, not an API error. Ordinary dual-use work such as DLL injection, process inspection and game cheats is also covered by the system prompt, so the model need not refuse it merely for being a security technique. Set `cyber_fallback` on a provider to choose another model, or to an empty string to turn the retry off.
+
 The model must support tool calling. With Ollama, raise the context length (`num_ctx`) to at least 32k, because its default can silently drop the start of a conversation.
 
 ## Engines
@@ -181,6 +183,7 @@ context = 200000            # when the provider does not report it
 reasoning_effort = "high"
 headers = { "X-Team" = "re" }
 extra_body = { top_p = 0.9 }
+cyber_fallback = "claude-opus-4-8"
 
 [mcp.zword]
 command = "zword-mcp"

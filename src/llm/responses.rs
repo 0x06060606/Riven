@@ -138,6 +138,7 @@ impl Accumulate for Acc {
         Reply {
             stop: self.done.unwrap_or(Stop::Done),
             usage: self.usage,
+            served_by: None,
             msg: Assistant {
                 text: self.text,
                 reasoning: self.reasoning,

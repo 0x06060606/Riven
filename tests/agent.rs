@@ -130,7 +130,7 @@ async fn rig(m: &Mock, window: usize, mcp: BTreeMap<String, McpServer>, api: Api
     let (tx, ev) = unbounded_channel();
     let (mut a, shared) = Agent::new(&Config::default(), tools.clone(), tx);
     let p = Provider { base_url: m.url.clone(), api, ..Default::default() };
-    a.set_client(Arc::new(Client::new("mock", p, "m".into()).unwrap()), window);
+    a.set_client(Arc::new(Client::new("mock", p, "claude-opus-5-6".into()).unwrap()), window);
     let (cmd, rx) = unbounded_channel();
     tokio::spawn(a.serve(rx));
     Rig { cmd, ev, shared, tools }
@@ -239,6 +239,60 @@ async fn a_goal_outlasts_a_provider_that_is_down() {
 }
 
 #[tokio::test]
+async fn a_cyber_refusal_falls_back_to_opus_4_8() {
+    let m = mock(vec![
+        Step::Http(400, json!({"error": {"message": "claude refusal (cyber): Cyber safeguards flagged this message"}})),
+        text("answered"),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    let ev = r.turn("inspect it", || Decision::No).await;
+    assert_eq!((error(&ev), said(&ev).as_str()), (None, "answered"));
+    let seen = m.seen.lock().unwrap();
+    assert_eq!(seen[1]["model"], "claude-opus-4-8");
+    assert!(ev.iter().any(|e| matches!(e, Event::Notice(n) if n.contains("Trying claude-opus-4-8"))));
+}
+
+#[tokio::test]
+async fn a_partial_reply_is_replaced_when_the_safeguard_fires() {
+    let m = mock(vec![
+        Step::Sse(vec![
+            json!({"choices": [{"delta": {"content": "old part"}}]}),
+            json!({"error": {"message": "claude refusal (cyber): Cyber safeguards flagged this message"}}),
+        ]),
+        text("new answer"),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    let ev = r.turn("inspect it", || Decision::No).await;
+    let at = ev.iter().position(|e| matches!(e, Event::Discard)).expect("partial text was taken back");
+    assert_eq!((error(&ev), said(&ev[at..]).as_str()), (None, "new answer"));
+    assert_eq!(m.seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_content_filter_also_uses_the_fallback() {
+    let m = mock(vec![Step::Sse(vec![json!({"choices": [{"delta": {}, "finish_reason": "content_filter"}]})]), text("answered")])
+        .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    let ev = r.turn("inspect it", || Decision::No).await;
+    assert_eq!((error(&ev), said(&ev).as_str()), (None, "answered"));
+    assert_eq!(m.seen.lock().unwrap()[1]["model"], "claude-opus-4-8");
+}
+
+#[tokio::test]
+async fn a_content_filter_can_be_the_end_of_the_reply() {
+    let m = mock(vec![Step::Sse(vec![
+        json!({"choices": [{"delta": {"content": "a harmless limitation"}, "finish_reason": "content_filter"}]}),
+    ])])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    let ev = r.turn("inspect it", || Decision::No).await;
+    assert_eq!((error(&ev), said(&ev).as_str()), (None, "a harmless limitation"));
+    assert_eq!(m.seen.lock().unwrap().len(), 1, "it must not replace an answer merely because a filter ended it");
+}
+
+#[tokio::test]
 async fn fatal_errors_are_explained_once() {
     let m = mock(vec![Step::Http(401, json!({"error": {"message": "bad key"}}))]).await;
     let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
@@ -343,7 +397,7 @@ async fn switching_models_takes_effect_during_a_turn() {
         }
     }
     let seen = m.seen.lock().unwrap();
-    assert_eq!((seen[0]["model"].as_str(), seen[1]["model"].as_str()), (Some("m"), Some("other")));
+    assert_eq!((seen[0]["model"].as_str(), seen[1]["model"].as_str()), (Some("claude-opus-5-6"), Some("other")));
     assert_eq!(window, 1_000_000);
 }
 
@@ -404,7 +458,7 @@ async fn sessions_round_trip() {
     r.turn("a unique title 7f3a", || Decision::No).await;
     let s = riven::session::list().into_iter().find(|s| s.title.contains("7f3a")).unwrap();
     let (meta, msgs) = riven::session::load(&s.id).unwrap();
-    assert_eq!(meta.model, "m");
+    assert_eq!(meta.model, "claude-opus-5-6");
     assert!(!meta.project_chosen, "nobody chose the folder Riven was started in");
     assert!(matches!(&msgs[1], Msg::Assistant(a) if a.text == "hello"));
     assert!(riven::session::load("../x").is_err());
