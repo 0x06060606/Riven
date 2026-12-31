@@ -205,3 +205,31 @@ fn typing_does_not_answer_an_approval() {
     t.wait("ok, skipped");
     t.quit();
 }
+
+/// Programs can write to the console itself, past redirected output. That must
+/// not land on top of the interface.
+#[cfg(windows)]
+#[test]
+fn commands_cannot_draw_over_the_screen() {
+    // The names are put together at run time, so the card does not show them.
+    let cmd =
+        "Write-Progress -Activity ('BLUE'+'BAR') -Status 'x'; cmd /c ('echo CON'+'LEAK > CON'); Start-Sleep 2; 'fin'+'ished'";
+    let (url, seen) = provider(vec![vec![call("run_command", json!({"command": cmd}))], vec![json!({"content": "all quiet"})]]);
+    let t = Term::start(&url, &[]);
+    t.wait("Drop a file here");
+    t.keys("go\r");
+    t.wait("Run this command?");
+    std::thread::sleep(Duration::from_millis(800));
+    t.keys("y");
+    let end = Instant::now() + Duration::from_secs(20);
+    while !t.text().contains("all quiet") {
+        let s = t.text();
+        assert!(!s.contains("BLUEBAR") && !s.contains("CONLEAK"), "drawn over the interface:\n{s}");
+        assert!(Instant::now() < end, "never finished:\n{s}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The real output still arrives.
+    let result = seen.lock().unwrap()[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(result.contains("finished") && result.contains("exit code 0"), "{result}");
+    t.quit();
+}

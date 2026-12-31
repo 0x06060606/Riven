@@ -42,8 +42,9 @@ const KEEP: usize = 200_000;
 async fn command(cwd: &Path, cmd: &str, limit: Duration, cancel: &CancellationToken) -> Result<Output> {
     let mut c = if cfg!(windows) {
         let mut c = tokio::process::Command::new("powershell.exe");
-        // Without this PowerShell writes its output in the legacy code page.
-        let cmd = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {cmd}");
+        // Without the first, PowerShell writes its output in the legacy code page.
+        // The second also makes Windows PowerShell's web requests much faster.
+        let cmd = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; {cmd}");
         c.args(["-NoProfile", "-NonInteractive", "-Command", &cmd]);
         c
     } else {
@@ -54,6 +55,10 @@ async fn command(cwd: &Path, cmd: &str, limit: Duration, cancel: &CancellationTo
     c.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(unix)]
     c.process_group(0);
+    // A hidden console of its own: programs that write to the console directly
+    // would otherwise draw over the interface.
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = c.spawn().context("cannot start the shell")?;
     let pid = child.id();
     let (mut so, mut se) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
@@ -109,4 +114,35 @@ async fn kill_tree(pid: Option<u32>) {
         k
     };
     let _ = k.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().await;
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    async fn go(cmd: &str, secs: u64) -> Output {
+        command(&std::env::temp_dir(), cmd, Duration::from_secs(secs), &CancellationToken::new()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn output_survives_the_hidden_console() {
+        let o = go("'h\u{e9}llo \u{6f22}'; cmd /c 'echo inner'; [Console]::Error.WriteLine('bad'); exit 3", 30).await;
+        for part in ["h\u{e9}llo \u{6f22}", "inner", "[stderr]", "bad", "[exit code 3]"] {
+            assert!(o.text.contains(part), "{part}: {}", o.text);
+        }
+        assert!(!o.ok);
+    }
+
+    #[tokio::test]
+    async fn a_timeout_stops_the_programs_it_started() {
+        let marker = std::env::temp_dir().join(format!("riven-kill-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let inner = format!("Start-Sleep 5; Set-Content -LiteralPath '{}' x", marker.display());
+        let o = go(&format!("powershell -NoProfile -Command \"{inner}\""), 2).await;
+        assert!(o.text.contains("stopped after 2 seconds"), "{}", o.text);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let survived = marker.exists();
+        let _ = std::fs::remove_file(&marker);
+        assert!(!survived, "the inner program kept running");
+    }
 }
