@@ -287,6 +287,7 @@ impl Agent {
         let single: Vec<_> = single.collect();
         self.meta.open.extend(single);
         self.meta.project = Some(ws.project());
+        self.meta.project_chosen = ws.has_project();
         self.meta.goal = self.goal.lock().unwrap().clone();
         if let Err(e) = session::save(&self.meta, &self.msgs) {
             self.emit(Event::Notice(format!("session not saved: {e:#}")));

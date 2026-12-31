@@ -285,6 +285,7 @@ async fn sessions_round_trip() {
     let s = riven::session::list().into_iter().find(|s| s.title.contains("7f3a")).unwrap();
     let (meta, msgs) = riven::session::load(&s.id).unwrap();
     assert_eq!(meta.model, "m");
+    assert!(!meta.project_chosen, "nobody chose the folder Riven was started in");
     assert!(matches!(&msgs[1], Msg::Assistant(a) if a.text == "hello"));
     assert!(riven::session::load("../x").is_err());
 }

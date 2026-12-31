@@ -19,6 +19,9 @@ pub struct Meta {
     pub open: Vec<PathBuf>,
     #[serde(default)]
     pub project: Option<PathBuf>,
+    /// Whether `project` was chosen, rather than just where Riven was started.
+    #[serde(default)]
+    pub project_chosen: bool,
     #[serde(default)]
     pub goal: Option<crate::goal::Goal>,
     #[serde(default)]

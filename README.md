@@ -73,6 +73,29 @@ Code goes to the **project folder**: the first folder you open, or the one you c
 
 Riven records which functions have been rewritten and where, and shows the share per binary. This is kept with the binary, so a long rewrite can continue in later sessions. The model marks its own progress, and `verified` means it says it compared behaviour with the original. Check that yourself before you rely on it.
 
+## Goals
+
+For longer jobs, set an objective. Riven then keeps working until it is met, instead of stopping at each milestone:
+
+```text
+/goal Rewrite core.dll in Rust with the same exports, until all tests pass
+```
+
+The agent turns the objective into a checklist, and its progress shows above the message box. It cannot close the goal while an item is open, and the first time it reports the goal as met it is sent back to check the result with tools. That catches a lot, but it is still the model judging its own work, so look at the evidence it gives.
+
+| Command | Action |
+|---|---|
+| `/goal <objective>` | Set a goal, replacing the current one |
+| `/goal` | Show the goal and its checklist |
+| `/goal pause`, `/goal resume` | Stop pursuing it, and go on |
+| `/goal clear` | Drop it |
+
+You can still send messages while it works. A goal pauses when you press Esc, when an error stops the turn, when the model stops three times in a row without getting on with it, and after 1,000 model calls (`goal_steps`). If the agent needs something only you can give, it says so and waits for your answer. The goal is saved with the session, and a reopened session waits for `/goal resume`.
+
+A goal does not change what needs approval. In `ask` mode Riven waits for you at every edit and command, so `edits` suits most goals better. Long goals can use a lot of tokens.
+
+In scripts, `riven run "..." --goal` does the same, and exits with status 2 if the goal is not met.
+
 ## Approval modes
 
 | Mode | Project code | Commands and other files |
@@ -138,6 +161,7 @@ approval = "ask"            # ask, edits, readonly or unrestricted
 theme = "rift"              # rift, abyss, phosphor or bone
 motion = true               # animations
 max_steps = 100             # model calls per turn before pausing
+goal_steps = 1000           # the same while a goal is active
 instructions = "Prefer short answers."
 
 [providers.work]

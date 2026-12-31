@@ -592,7 +592,8 @@ impl App {
         }
         if let Some(p) = &meta.project
             && p.is_dir()
-            && p != std::path::Path::new(&meta.cwd)
+            // Sessions saved by older versions lack the flag.
+            && (meta.project_chosen || p != std::path::Path::new(&meta.cwd))
         {
             let _ = self.tools.ws.set_project(p);
         }

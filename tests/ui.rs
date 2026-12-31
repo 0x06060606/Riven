@@ -235,3 +235,20 @@ async fn goals_are_set_shown_and_cleared() {
     a.command("goal", "clear");
     assert!(!frame(&mut a, 140, 40).contains("◎ find the"));
 }
+
+#[tokio::test]
+async fn a_resumed_session_keeps_the_chosen_project_folder() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().to_path_buf();
+    for chosen in [false, true] {
+        let mut a = app().await;
+        // The folder Riven was started in, chosen with /project or not.
+        let meta = riven::session::Meta {
+            project: Some(dir.clone()),
+            project_chosen: chosen,
+            ..riven::session::Meta::new(dir.display().to_string())
+        };
+        a.resume(meta, vec![]);
+        assert_eq!(a.tools.ws.has_project(), chosen);
+    }
+}
