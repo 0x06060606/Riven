@@ -35,6 +35,39 @@ fn dir() -> PathBuf {
     data_dir().join("images")
 }
 
+/// Screenshots are only of use while the model works with them, and can show
+/// private things, so they do not stay.
+fn screens() -> PathBuf {
+    data_dir().join("screens")
+}
+
+/// Save a screenshot. Returns its marker.
+pub fn keep_screen(i: &RgbImage) -> Result<String> {
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    SWEEP.call_once(|| {
+        for e in std::fs::read_dir(screens()).into_iter().flatten().flatten() {
+            let age = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a.as_secs() > 86_400) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    });
+    // Small text survives PNG best, but photos and gradients get large.
+    save(i, &screens(), 900 << 10)
+}
+
+/// Replace the screenshots in a text, and delete the files of those that
+/// `kept` does not show as well: a screen that did not change is one file.
+pub fn drop_screens(text: &str, kept: &str) -> String {
+    let gone = MARKER.replace_all(text, |c: &Captures| {
+        for ext in ["png", "jpg"].iter().filter(|_| !kept.contains(&c[1])) {
+            let _ = std::fs::remove_file(screens().join(format!("{}.{ext}", &c[1])));
+        }
+        "[older screenshot removed]"
+    });
+    gone.into_owned()
+}
+
 fn is_picture(p: &Path) -> bool {
     let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
@@ -94,18 +127,22 @@ pub fn keep(i: DynamicImage) -> Result<String> {
     } else {
         i
     };
-    let i = DynamicImage::ImageRgb8(on_white(i));
+    save(&on_white(i), &dir(), MAX_PNG)
+}
+
+/// Write an image as PNG, or as JPEG if that is larger than `max`.
+fn save(i: &RgbImage, dir: &Path, max: usize) -> Result<String> {
     let encode = |f: ImageFormat| -> Result<Vec<u8>> {
         let mut b = Cursor::new(vec![]);
         i.write_to(&mut b, f).context("cannot encode the image")?;
         Ok(b.into_inner())
     };
     let (mut data, mut ext) = (encode(ImageFormat::Png)?, "png");
-    if data.len() > MAX_PNG {
+    if data.len() > max {
         (data, ext) = (encode(ImageFormat::Jpeg)?, "jpg");
     }
     let id: String = Sha256::digest(&data).iter().take(6).map(|b| format!("{b:02x}")).collect();
-    let to = dir().join(format!("{id}.{ext}"));
+    let to = dir.join(format!("{id}.{ext}"));
     if !to.exists() {
         write_atomic(&to, &data)?;
     }
@@ -156,10 +193,17 @@ pub fn parts(text: &str) -> Option<Vec<Part>> {
 }
 
 fn load(id: &str) -> Option<String> {
-    [("png", "png"), ("jpg", "jpeg")].iter().find_map(|(ext, mime)| {
-        let d = std::fs::read(dir().join(format!("{id}.{ext}"))).ok()?;
-        Some(format!("data:image/{mime};base64,{}", crate::tui::base64(&d)))
-    })
+    let from = |dir: PathBuf| {
+        [("png", "png"), ("jpg", "jpeg")].iter().find_map(|(ext, mime)| {
+            let d = std::fs::read(dir.join(format!("{id}.{ext}"))).ok()?;
+            Some(format!("data:image/{mime};base64,{}", crate::tui::base64(&d)))
+        })
+    };
+    from(dir()).or_else(|| from(screens()))
+}
+
+pub fn markers(text: &str) -> Vec<String> {
+    MARKER.find_iter(text).map(|m| m.as_str().into()).collect()
 }
 
 pub fn count(text: &str) -> usize {
@@ -169,9 +213,7 @@ pub fn count(text: &str) -> usize {
 
 /// For a model that cannot see.
 pub fn left_out(text: &str) -> String {
-    MARKER
-        .replace_all(text, "[the analyst pasted an image here, but this model cannot see images; say so if it matters]")
-        .into_owned()
+    MARKER.replace_all(text, "[an image belongs here, but this model cannot see images; say so if it matters]").into_owned()
 }
 
 /// For people, who have no use for the id.

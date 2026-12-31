@@ -320,6 +320,8 @@ impl Approval {
         let (engine, name) = super::transcript::title(&self.name, &serde_json::Value::Null);
         let verb: String = match self.name.as_str() {
             "run_command" => "Run this command?".into(),
+            _ if self.scope == crate::computer::SEE => "Let Riven see your screen?".into(),
+            _ if self.scope == crate::computer::CONTROL => "Let Riven control your mouse and keyboard?".into(),
             "write_file" => "Write this file?".into(),
             "edit_file" => "Make this change?".into(),
             "patch_bytes" => "Write a patched copy?".into(),
@@ -348,6 +350,7 @@ impl Approval {
         let always = match self.name.as_str() {
             _ if self.scope == crate::tools::EDITS => "allow all edits in this project",
             "run_command" => "always this exact command",
+            crate::computer::TOOL => "for this whole conversation",
             _ if self.scope.starts_with("read in ") => "always in this folder",
             _ => "always for this",
         };

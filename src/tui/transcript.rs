@@ -340,6 +340,9 @@ pub fn gist(name: &str, args: &Value) -> String {
     if name == crate::goal::TOOL {
         return one(&a["status"]).unwrap_or_default();
     }
+    if name == crate::computer::TOOL {
+        return crate::computer::Action::parse(a).map(|x| clean(&x.say())).unwrap_or_default();
+    }
     if name == swarm::TOOL {
         let brief = a["brief"].as_str().unwrap_or_default();
         return clean(brief.trim().lines().next().unwrap_or("")).trim().into();
@@ -387,6 +390,7 @@ fn outcome(name: &str, out: &str, ok: bool) -> String {
         "open_target" | "overview" => out.lines().find_map(|l| l.strip_prefix("kind: ")).unwrap_or("").into(),
         "run_command" => last.trim_matches(['[', ']']).into(),
         crate::goal::TOOL if first.starts_with("not closed") => "checking the result first".into(),
+        crate::computer::TOOL => out.lines().find_map(|l| l.strip_prefix("in front: ")).unwrap_or("").into(),
         swarm::TOOL => first.split("; ").next().unwrap_or(first).into(),
         crate::goal::TOOL => first.split(". ").next().unwrap_or(first).into(),
         "annotate" => first.split_once(": ").map_or(first, |x| x.1).into(),
@@ -411,6 +415,7 @@ fn tool(x: &Tool, open: bool, w: usize, t: &Theme, secs: f32) -> Vec<Line<'stati
         "mark_rewritten" => "✓",
         crate::goal::TOOL => "◎",
         swarm::TOOL => "⁂",
+        crate::computer::TOOL => "▣",
         _ if engine.is_some() => "◈",
         _ => "◆",
     };
@@ -493,7 +498,7 @@ fn tool(x: &Tool, open: bool, w: usize, t: &Theme, secs: f32) -> Vec<Line<'stati
         let mut lines = vec![];
         match serde_json::from_str::<Value>(o).ok().filter(|v| v.is_object() || v.is_array()) {
             Some(j) => json_lines(&j, "", 0, &mut lines),
-            None => lines.extend(clean(o).lines().map(|l| (l.to_string(), ""))),
+            None => lines.extend(clean(&crate::picture::tidy(o)).lines().map(|l| (l.to_string(), ""))),
         }
         let more = lines.len().saturating_sub(MAX_LINES);
         for (l, lang) in lines.into_iter().take(MAX_LINES) {

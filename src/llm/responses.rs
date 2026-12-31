@@ -4,11 +4,14 @@ use super::*;
 
 pub fn body(model: &str, req: &Request, origin: &str, sees: bool) -> Value {
     let mut input = Vec::new();
-    for m in req.msgs {
+    for (i, m) in req.msgs.iter().enumerate() {
         match m {
             Msg::User { text } => input.push(json!({"role": "user", "content": content(text, sees)})),
             Msg::Tool { id, content, .. } => {
-                input.push(json!({"type": "function_call_output", "call_id": id, "output": content}))
+                input.push(json!({"type": "function_call_output", "call_id": id, "output": content}));
+                if let Some(s) = screenshots(req.msgs, i) {
+                    input.push(json!({"role": "user", "content": self::content(&s, sees)}));
+                }
             }
             Msg::Assistant(a) => {
                 if let (true, Value::Array(items)) = (a.origin == origin, &a.replay) {

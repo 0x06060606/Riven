@@ -115,6 +115,8 @@ async fn approval_cards_say_what_is_being_allowed() {
     for (name, scope, want) in [
         ("rea__uninstall_adb_package", "rea__uninstall_adb_package", "Let rea run uninstall_adb_package?"),
         ("read_file", "read in /home/me/.ssh", "Read outside the workspace?"),
+        ("computer", riven::computer::SEE, "Let Riven see your screen?"),
+        ("computer", riven::computer::CONTROL, "Let Riven control your mouse and keyboard?"),
     ] {
         let mut a = app().await;
         let (tx, _rx) = tokio::sync::oneshot::channel();
@@ -376,4 +378,20 @@ async fn images_are_added_to_the_message() {
     a.input.set("");
     a.paste(&d.path().display().to_string());
     assert_eq!(a.input.text, d.path().display().to_string());
+}
+
+#[tokio::test]
+async fn using_the_computer_reads_like_a_sentence() {
+    let mut a = app().await;
+    a.command("computer", "");
+    assert_eq!(a.input.text, if cfg!(windows) { "/computer " } else { "" });
+    let args = json!({"action": "click", "x": 640, "y": 300});
+    a.on(Ui::Agent(Event::ToolStart { id: "c".into(), name: "computer".into(), args }));
+    let out = Output::text("in front: \"Untitled - Notepad\"\n[image 0123456789ab 1568x882]");
+    a.on(Ui::Agent(Event::ToolEnd { id: "c".into(), out, took: Duration::from_secs(1) }));
+    let s = frame(&mut a, 160, 40);
+    assert!(s.contains("Clicking at 640, 300") && s.contains("Untitled - Notepad"), "{s}");
+    a.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    let s = frame(&mut a, 160, 40);
+    assert!(s.contains("[image 1568x882]") && !s.contains("0123456789ab"), "{s}");
 }

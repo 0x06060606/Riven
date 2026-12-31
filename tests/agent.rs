@@ -1199,3 +1199,67 @@ async fn a_model_without_sight_goes_on_without_the_image() {
         assert!(v["messages"][1]["content"].as_str().unwrap().contains("cannot see images"));
     }
 }
+
+/// Nothing in these tests may touch the real screen or mouse, so every request
+/// for them is declined.
+#[tokio::test]
+async fn the_computer_is_used_only_with_consent() {
+    let m = mock(vec![
+        calls(&[("computer", json!({"action": "screenshot"})), ("computer", json!({"action": "type", "text": "hi"}))]),
+        calls(&[("computer", json!({"action": "click", "x": 1}))]),
+        text("ok"),
+        calls(&[("computer", json!({"action": "type", "text": "hi"}))]),
+        text("ok"),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.cmd.send(Cmd::Submit("go".into(), CancellationToken::new())).ok().unwrap();
+    let mut asked = vec![];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(20), r.ev.recv()).await.expect("stuck").unwrap() {
+            Event::Approve { scope, reply, .. } => {
+                asked.push(scope);
+                drop(reply.send(Decision::No));
+            }
+            Event::TurnEnd { error, .. } => break assert_eq!(error, None),
+            _ => {}
+        }
+    }
+    assert_eq!(asked, ["see the screen", "control the computer"]);
+    // Writing project code without asking says nothing about the mouse.
+    *r.shared.approval.write().unwrap() = Approval::Edits;
+    r.cmd.send(Cmd::Submit("go".into(), CancellationToken::new())).ok().unwrap();
+    let ev = r.drain(|| Decision::No).await;
+    assert!(ev.iter().any(|e| matches!(e, Event::ToolEnd { out, .. } if out.text.contains("declined"))));
+    let seen = m.seen.lock().unwrap();
+    let offered = seen[0]["tools"].to_string().contains("\"computer\"");
+    assert_eq!(offered, cfg!(windows), "offered only where it works");
+    assert!(seen[2]["messages"].to_string().contains("give `x` and `y`"));
+}
+
+#[tokio::test]
+async fn screenshots_follow_the_results_and_old_ones_go() {
+    home();
+    let shot = |n: u8| riven::picture::keep_screen(&image::RgbImage::from_pixel(40, 30, image::Rgb([n, 0, 0]))).unwrap();
+    let call = |id: &str, name: &str| riven::llm::Call { id: id.into(), name: name.into(), args: "{}".into(), extra: None };
+    let tool = |id: &str, name: &str, content: String| Msg::Tool { id: id.into(), name: name.into(), content, ok: true };
+    let mut msgs = vec![Msg::User { text: "use it".into() }];
+    for n in 0..8 {
+        let calls = vec![call("a", "computer"), call("b", "strings")];
+        msgs.push(Msg::Assistant(riven::llm::Assistant { calls, ..Default::default() }));
+        msgs.push(tool("a", "computer", format!("done\n{}", shot(n))));
+        // A string in a target that looks like a screenshot is only text.
+        msgs.push(tool("b", "strings", shot(n)));
+    }
+    let m = mock(vec![calls(&[("list_dir", json!({"path": "."}))]), text("ok")]).await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.cmd.send(Cmd::Load(Box::new(riven::session::Meta::new("x".into())), msgs)).ok().unwrap();
+    r.turn("go on", || Decision::No).await;
+    let seen = m.seen.lock().unwrap();
+    let images = |i: usize| seen[i]["messages"].to_string().matches("data:image/png").count();
+    assert_eq!((images(0), images(1)), (8, 3));
+    // Results of one step stay together; the screen comes after them.
+    let roles: Vec<&str> = seen[0]["messages"].as_array().unwrap()[2..6].iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["assistant", "tool", "tool", "user"]);
+    assert!(seen[1]["messages"].to_string().contains("older screenshot removed"));
+}

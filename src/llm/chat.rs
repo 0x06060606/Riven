@@ -4,7 +4,7 @@ use super::*;
 
 pub fn body(model: &str, req: &Request, origin: &str, stream_options: bool, sees: bool) -> Value {
     let mut msgs = vec![json!({"role": "system", "content": req.system})];
-    for m in req.msgs {
+    for (i, m) in req.msgs.iter().enumerate() {
         msgs.push(match m {
             Msg::User { text } => json!({"role": "user", "content": content(text, sees)}),
             Msg::Tool { id, content, .. } => json!({"role": "tool", "tool_call_id": id, "content": content}),
@@ -39,6 +39,9 @@ pub fn body(model: &str, req: &Request, origin: &str, stream_options: bool, sees
                 o
             }
         });
+        if let Some(s) = screenshots(req.msgs, i) {
+            msgs.push(json!({"role": "user", "content": content(&s, sees)}));
+        }
     }
     let mut b = json!({"model": model, "messages": msgs, "stream": true});
     if stream_options {

@@ -1,5 +1,6 @@
 //! The agent loop: ask the model, run the tools it wants, repeat.
 
+use crate::computer;
 use crate::config::{Approval, Config};
 use crate::goal::{self, Goal};
 use crate::llm::{Client, Delta, LlmError, Msg, Request, Stop, ToolDef, Usage, msg_tokens};
@@ -117,6 +118,8 @@ pub struct Agent {
     /// Held while the analyst decides, so that workers ask one at a time and
     /// an answer of "always" counts for those that wait.
     asking: Arc<tokio::sync::Mutex<()>>,
+    /// Whether the model may use the screen, mouse and keyboard.
+    computer: bool,
     /// Agents a swarm runs at once.
     workers: usize,
     /// Set when this agent is a worker itself.
@@ -245,6 +248,7 @@ impl Agent {
             approval: approval.clone(),
             allowed: Arc::default(),
             asking: Arc::default(),
+            computer: cfg.computer && computer::supported(),
             workers: cfg.swarm_workers.min(swarm::MAX_TASKS),
             seat: None,
             spent: Mutex::default(),
@@ -412,6 +416,9 @@ impl Agent {
         }
         self.save();
         self.usage();
+        if self.computer {
+            computer::finish();
+        }
         self.emit(Event::TurnEnd { error: r.err().map(|e| e.to_string()), cancelled: cancel.is_cancelled() });
     }
 
@@ -559,11 +566,13 @@ impl Agent {
             for (c, out) in calls.iter().zip(&mut results) {
                 let key = format!("{} {}", c.name, c.args);
                 last_call = if last_call.0 == key { (key, last_call.1 + 1) } else { (key, 1) };
-                if last_call.1 >= 3 {
+                // Scrolling on and on is not going in circles.
+                if last_call.1 >= 3 && c.name != computer::TOOL {
                     out.text.push_str("\n[This is the same call with the same result again. Try something different or answer with what you have.]");
                 }
                 self.msgs.push(Msg::Tool { id: c.id.clone(), name: c.name.clone(), content: out.text.clone(), ok: out.ok });
             }
+            self.drop_old_screens();
             if results.iter().any(|o| o.opened) {
                 self.announced = Some(self.workspace_key());
             }
@@ -754,6 +763,7 @@ impl Agent {
             _ if cancel.is_cancelled() => Output::error("cancelled by the user"),
             Err(e) => Output::error(format!("error: {e}")),
             Ok(a) if c.name == goal::TOOL => self.update_goal(&a),
+            Ok(a) if c.name == computer::TOOL => self.use_computer(a, cancel).await,
             Ok(a) if c.name == swarm::TOOL => self.swarm(&c.id, a, cancel).await,
             Ok(a) => {
                 let a = match self.seated(c, a) {
@@ -796,10 +806,48 @@ impl Agent {
         } else if self.workers > 0 {
             v.push(swarm::def(self.workers));
         }
+        if self.computer {
+            v.push(computer::def());
+        }
         if self.goal_active() {
             v.push(goal::def());
         }
         v
+    }
+
+    async fn use_computer(&self, args: Value, cancel: &CancellationToken) -> Output {
+        if !self.computer {
+            return Output::error("error: the computer cannot be used here");
+        }
+        let cancel = cancel.clone();
+        // It looks at the token itself, because a pressed key or button has to
+        // be let go before it stops.
+        match tokio::task::spawn_blocking(move || computer::run(&args, &cancel)).await {
+            Ok(Ok(t)) => Output::text(t),
+            Ok(Err(e)) => Output::error(format!("error: {e:#}")),
+            Err(e) => Output::error(format!("internal error: {e}")),
+        }
+    }
+
+    /// Only the latest screenshots are of use, and every request carries all of
+    /// them. They go several at a time, so that the provider's cache of the
+    /// conversation lasts for a few steps.
+    fn drop_old_screens(&mut self) {
+        const MOST: usize = 7;
+        const KEPT: usize = 3;
+        let shows = |m: &Msg| matches!(m, Msg::Tool { name, content, .. } if name == computer::TOOL && crate::picture::count(content) > 0);
+        let v: Vec<usize> = (0..self.msgs.len()).filter(|i| shows(&self.msgs[*i])).collect();
+        if v.len() <= MOST {
+            return;
+        }
+        let (old, new) = v.split_at(v.len() - KEPT);
+        let text = |i: &usize| if let Msg::Tool { content, .. } = &self.msgs[*i] { content.as_str() } else { "" };
+        let kept: String = new.iter().map(text).collect();
+        for i in old {
+            if let Msg::Tool { content, .. } = &mut self.msgs[*i] {
+                *content = crate::picture::drop_screens(content, &kept);
+            }
+        }
     }
 
     // ---- swarm -------------------------------------------------------------
@@ -845,6 +893,8 @@ impl Agent {
             approval: self.approval.clone(),
             allowed: self.allowed.clone(),
             asking: self.asking.clone(),
+            // There is only one mouse.
+            computer: false,
             workers: 0,
             seat: Some(seat),
             spent: Mutex::default(),

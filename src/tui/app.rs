@@ -53,6 +53,7 @@ pub enum Ui {
 pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("goal", "[objective | pause | resume | clear]", "Set an objective and work until it is met"),
     ("swarm", "<task>", "Divide a large job between several agents that work at the same time"),
+    ("computer", "<task>", "Let Riven see the screen and use mouse and keyboard for a task"),
     ("image", "[path]", "Add an image from the clipboard or a file to your message"),
     ("open", "<path>", "Open a binary, or a folder of them"),
     ("files", "", "Show the workspace: binaries and code"),
@@ -816,6 +817,18 @@ impl App {
                 }
             }
             "goal" => self.goal(args),
+            "computer" if !crate::computer::supported() => self.toast("using the computer works only on Windows so far"),
+            "computer" if !self.cfg.computer => self.toast("this is off: computer is false in config.toml"),
+            "computer" if args.is_empty() => self.input.set("/computer "),
+            "computer" if self.client.is_none() => {
+                self.input.set(format!("/computer {args}"));
+                self.toast("choose a model first");
+                if self.provider.is_some() { self.pick_model() } else { self.pick_provider() }
+            }
+            "computer" => {
+                self.send(format!("Use the computer for this: {args}"));
+                self.remember();
+            }
             "image" if args.is_empty() => self.paste_clipboard(),
             "image" => {
                 let v = self.paths(args).into_iter().map(|p| self.cwd.join(p)).collect();

@@ -10,6 +10,7 @@
 - **Works on whole folders.** Open every binary of a program at once. The agent searches across them, and calls lead from one file into the next.
 - **Writes code.** It can rewrite a function, a library or a program in Rust or any other language, with diffs, undo and progress tracking.
 - **Works in parallel.** A [swarm](#swarms) of agents can divide the functions of a binary between them.
+- **Uses the computer.** On Windows it can [see the screen and work the mouse and keyboard](#using-the-computer), with an overlay that shows what it does.
 - **Remembers.** Names, comments and findings are saved per file hash, and appear in every later disassembly.
 - **Asks first.** By default, nothing that runs a command or changes a file happens without your approval.
 
@@ -108,6 +109,24 @@ A goal does not change what needs approval. In `ask` mode Riven waits for you at
 
 In scripts, `riven run "..." --goal` does the same, and exits with status 2 if the goal is not met.
 
+## Using the computer
+
+On Windows, Riven can look at the screen and use mouse and keyboard, for programs that can only be operated or observed that way:
+
+```text
+/computer Open the settings of the program in front and tell me which options are greyed out
+```
+
+While it does, the edges of the screen glow, the pointer carries a Riven tag, and a bar at the bottom says what it is doing. **Esc stops it at once, whichever program is in front.** The overlay takes no clicks and is not in the screenshots the model gets.
+
+- Riven asks before it first looks at the screen, and again before it first uses mouse or keyboard. "Always" covers the rest of the conversation. `readonly` mode refuses control, and `unrestricted` does not ask.
+- Screenshots show everything on that monitor and go to your model provider. Close what they should not show. Only the latest few are sent, and the files are deleted within about a day.
+- Riven cannot click or type into the program its own terminal runs in, so it cannot answer its own questions. Everything else you can do with mouse and keyboard, it can do too. Use a virtual machine for anything risky.
+- Text on the screen can try to give the model instructions. Riven tells it to treat that as data, but keep an eye on it.
+- It cannot control programs that run as administrator unless Riven does too, and never the lock screen or administrator prompts.
+
+The model must be able to see images, and should be good at finding its way around a screen. `computer = false` turns all of this off.
+
 ## Swarms
 
 For a job with many independent parts, let several agents work at the same time:
@@ -205,6 +224,7 @@ motion = true               # animations
 max_steps = 100             # model calls per turn before pausing
 goal_steps = 1000           # the same while a goal is active
 swarm_workers = 4           # agents a swarm runs at once; 0 turns swarms off
+computer = true             # offer the screen, mouse and keyboard (Windows)
 instructions = "Prefer short answers."
 
 [providers.work]

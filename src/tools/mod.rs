@@ -122,6 +122,7 @@ impl Tools {
         let a = Args(args);
         let act = |what: String| Risk::Act { scope: format!("{name}: {what}"), what, edit: false };
         match name {
+            crate::computer::TOOL => crate::computer::risk(args),
             "run_command" => act(a.opt("command").unwrap_or_default()),
             "read_file" | "list_dir" => match a.opt("path").map(|p| self.ws.resolve(&p)) {
                 Some(p) if !self.ws.may_read(&p) => read_risk(&[p], name == "list_dir"),

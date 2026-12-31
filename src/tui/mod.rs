@@ -209,6 +209,9 @@ async fn events(app: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Ui>
             app.on(m);
             dirty = true;
         }
+        if app.focused && batch.iter().any(|e| matches!(e, Event::Key(k) if k.kind == KeyEventKind::Press)) {
+            crate::computer::mark_own_window();
+        }
         dirty |= !batch.is_empty();
         burst.feed(app, batch);
     }

@@ -54,6 +54,24 @@ pub struct ToolDef {
     pub parameters: Value,
 }
 
+/// Screenshots that follow this message. The wire formats have no place for an
+/// image in a tool result that every provider takes, so they are sent as a
+/// message of their own once all results of a step are in. Only the tool that
+/// makes them counts: what other tools return is data from a target.
+fn screenshots(msgs: &[Msg], i: usize) -> Option<String> {
+    let last = matches!(msgs[i], Msg::Tool { .. }) && !matches!(msgs.get(i + 1), Some(Msg::Tool { .. }));
+    if !last {
+        return None;
+    }
+    let step = msgs[..=i].iter().rev().map_while(|m| match m {
+        Msg::Tool { name, content, .. } => Some((name, content)),
+        _ => None,
+    });
+    let mut v: Vec<String> = step.filter(|(n, _)| *n == crate::computer::TOOL).flat_map(|(_, c)| picture::markers(c)).collect();
+    v.reverse();
+    (!v.is_empty()).then(|| format!("The screen now: {}", v.join(" ")))
+}
+
 pub struct Request<'a> {
     pub system: &'a str,
     pub msgs: &'a [Msg],
@@ -425,7 +443,11 @@ impl Client {
             }
             // The image stays in the history, so without this every later
             // message would fail as well.
-            let images = req.msgs.iter().any(|m| matches!(m, Msg::User { text } if picture::count(text) > 0));
+            let images = req.msgs.iter().any(|m| match m {
+                Msg::User { text } => picture::count(text) > 0,
+                Msg::Tool { name, content, .. } => name == crate::computer::TOOL && picture::count(content) > 0,
+                _ => false,
+            });
             if images && about_images(status, &low) && !self.blind.swap(true, Ordering::Relaxed) {
                 on(Delta::Notice(format!("{msg}. Asking again without the images: {} does not seem to take them", self.model)));
                 return Err(Fail::Again);
@@ -616,6 +638,9 @@ pub fn msg_tokens(m: &Msg) -> usize {
     8 + match m {
         Msg::User { text } => estimate_tokens(text) + picture::count(text) * picture::TOKENS,
         Msg::Assistant(a) => estimate_tokens(&a.text) + a.calls.iter().map(|c| 12 + estimate_tokens(&c.args)).sum::<usize>(),
+        Msg::Tool { name, content, .. } if name == crate::computer::TOOL => {
+            estimate_tokens(content) + picture::count(content) * picture::TOKENS
+        }
         Msg::Tool { content, .. } => estimate_tokens(content),
     }
 }
