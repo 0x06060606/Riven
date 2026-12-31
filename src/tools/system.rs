@@ -1,4 +1,4 @@
-//! Shell and file tools.
+//! Running commands.
 
 use super::{Args, Output, def};
 use crate::llm::ToolDef;
@@ -11,83 +11,27 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 pub fn has(name: &str) -> bool {
-    matches!(name, "run_command" | "read_file" | "write_file" | "list_dir")
+    name == "run_command"
 }
 
 pub fn defs() -> Vec<ToolDef> {
     let shell = if cfg!(windows) { "PowerShell" } else { "sh" };
-    vec![
-        def(
-            "run_command",
-            &format!(
-                "Run a {shell} command in the working directory. The user must approve it. Good for solver scripts and external tools. Never run the target itself unless the user asked for that."
-            ),
-            json!({"command": {"type": "string"}, "timeout": {"type": "integer", "description": "Seconds, default 60, at most 600"}}),
-            &["command"],
+    vec![def(
+        "run_command",
+        &format!(
+            "Run a {shell} command in the project folder: compilers, tests, solver scripts, external tools. Never run the target itself unless the user asked for that."
         ),
-        def(
-            "read_file",
-            "Read a text file.",
-            json!({"path": {"type": "string"}, "offset": {"type": "integer", "description": "First line, from 0"}, "limit": {"type": "integer", "description": "Lines, default 400"}}),
-            &["path"],
-        ),
-        def("list_dir", "List a directory with file sizes.", json!({"path": {"type": "string"}}), &[]),
-        def(
-            "write_file",
-            "Create or replace a text file. The user must approve it.",
-            json!({"path": {"type": "string"}, "content": {"type": "string"}}),
-            &["path", "content"],
-        ),
-    ]
+        json!({"command": {"type": "string"}, "timeout": {"type": "integer", "description": "Seconds, default 120, at most 1800"}}),
+        &["command"],
+    )]
 }
 
 pub async fn run(cwd: &Path, name: &str, args: &Value, cancel: &CancellationToken) -> Result<Output> {
     let a = Args(args);
     match name {
         "run_command" => {
-            let secs = a.num("timeout", 60).clamp(1, 600) as u64;
+            let secs = a.num("timeout", 120).clamp(1, 1800) as u64;
             command(cwd, &a.str("command")?, Duration::from_secs(secs), cancel).await
-        }
-        "read_file" => {
-            let p = cwd.join(a.str("path")?);
-            let d = tokio::fs::read(&p).await.with_context(|| format!("cannot read {}", p.display()))?;
-            if d.iter().take(8000).any(|b| *b == 0) {
-                bail!("{} is binary; open it with open_target", p.display());
-            }
-            let t = String::from_utf8_lossy(&d);
-            let (off, lim) = (a.num("offset", 0), a.num("limit", 400).clamp(1, 5000));
-            let total = t.lines().count();
-            let mut o: String = t.lines().skip(off).take(lim).map(|l| format!("{l}\n")).collect();
-            if off + lim < total {
-                o.push_str(&format!("[lines {off}–{} of {total}]", off + lim));
-            }
-            Ok(Output::text(o))
-        }
-        "list_dir" => {
-            let p = cwd.join(a.opt("path").unwrap_or_else(|| ".".into()));
-            let mut rd = tokio::fs::read_dir(&p).await.with_context(|| format!("cannot list {}", p.display()))?;
-            let mut v = vec![];
-            while let Some(e) = rd.next_entry().await? {
-                let n = e.file_name().to_string_lossy().into_owned();
-                v.push(match e.metadata().await {
-                    Ok(m) if m.is_dir() => format!("{:>12}  {n}/", ""),
-                    Ok(m) => format!("{:>12}  {n}", m.len()),
-                    Err(_) => format!("{:>12}  {n}", "?"),
-                });
-            }
-            v.sort_by_key(|l| l[14..].to_lowercase());
-            let n = v.len();
-            v.truncate(500);
-            Ok(Output::text(format!("{}\n{}\n[{n} entries]", p.display(), v.join("\n"))))
-        }
-        "write_file" => {
-            let p = cwd.join(a.str("path")?);
-            let c = a.0["content"].as_str().unwrap_or_default();
-            if let Some(d) = p.parent() {
-                tokio::fs::create_dir_all(d).await?;
-            }
-            tokio::fs::write(&p, c).await.with_context(|| format!("cannot write {}", p.display()))?;
-            Ok(Output::text(format!("wrote {} bytes to {}", c.len(), p.display())))
         }
         _ => bail!("there is no tool named `{name}`"),
     }

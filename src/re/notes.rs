@@ -21,6 +21,14 @@ pub struct Finding {
     pub confidence: String,
 }
 
+/// Where a function has been rewritten in another language.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Port {
+    pub path: String,
+    /// `partial`, `written` or `verified`.
+    pub status: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Notes {
     #[serde(default)]
@@ -29,6 +37,8 @@ pub struct Notes {
     pub comments: BTreeMap<u64, String>,
     #[serde(default)]
     pub findings: Vec<Finding>,
+    #[serde(default)]
+    pub ports: BTreeMap<u64, Port>,
     #[serde(skip)]
     file: Option<PathBuf>,
 }

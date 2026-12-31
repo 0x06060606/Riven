@@ -150,18 +150,25 @@ pub enum Approval {
     /// Ask before anything that runs code or changes files.
     #[default]
     Ask,
+    /// Write code in the project folder without asking; ask for the rest.
+    Edits,
     /// Refuse those actions without asking.
     Readonly,
-    /// Allow everything.
-    Auto,
+    /// Never ask. The UI warns before this is turned on and while it is.
+    #[serde(alias = "auto")]
+    Unrestricted,
 }
+
+pub const UNRESTRICTED_WARNING: &str = "Unrestricted mode is on. The model can run any command and change or delete any file \
+your account can reach, without asking. Text hidden in a target can try to misuse this. Use it only with files you trust or in a virtual machine.";
 
 impl Approval {
     pub fn name(self) -> &'static str {
         match self {
             Approval::Ask => "ask",
             Approval::Readonly => "read-only",
-            Approval::Auto => "auto",
+            Approval::Edits => "edits",
+            Approval::Unrestricted => "UNRESTRICTED",
         }
     }
 }

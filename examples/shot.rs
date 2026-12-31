@@ -27,9 +27,8 @@ async fn main() -> anyhow::Result<()> {
     let (w, h) = size.split_once('x').expect("--size WxH");
     let cfg = Config { theme: get("--theme"), motion: true, ..Config::load()? };
     let tools = Arc::new(Tools {
-        ws: Arc::new(Workspace::default()),
+        ws: Arc::new(Workspace::new(std::env::current_dir()?)),
         mcp: Hub::start(&Default::default(), Places::default()),
-        cwd: std::env::current_dir()?,
     });
     let (atx, mut arx) = unbounded_channel();
     let (agent, shared) = Agent::new(&cfg, tools.clone(), atx);
@@ -39,7 +38,7 @@ async fn main() -> anyhow::Result<()> {
     let mut app = App::new(cfg, State::default(), tools, shared, cmd, tx);
     app.connect(get("--provider").as_deref(), get("--model").as_deref());
     if let Some(p) = get("--open") {
-        app.open(&p);
+        app.open(p.split(';').map(Into::into).collect(), None);
     }
     if let Some(id) = get("--session") {
         let (m, v) = riven::session::load(&id)?;

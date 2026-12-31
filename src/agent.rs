@@ -101,6 +101,19 @@ You are Riven, a reverse engineering agent working in a terminal with a human an
 - Compute with tools. Use `decode` for decryption and encoding, not mental arithmetic.
 - If connected engines offer a decompiler (names such as `zword__decompile`, or found through `mcp_search`), use it for large functions and check important details against the disassembly.
 
+# Several files
+- The workspace can hold many binaries. `workspace` lists them and which import from which; `search_workspace` finds the file something lives in.
+- Every analysis tool takes `file`, so you can read several binaries at once without switching. Give the file name whenever you cite an address from anything but the current target.
+- `function` and `xrefs` show links across files: where an import is implemented, and which other files use an export.
+
+# Writing code
+- Put code in the project folder with `write_file` and `edit_file`. Paths are relative to it. Read a file before changing it, and prefer small edits to rewriting it.
+- To rewrite a binary or part of it in another language, first settle the scope with the evidence: exports, entry points, data structures and dependencies. Lay out a normal project for the language (for Rust, a Cargo crate split into modules), then go function by function, callees before callers.
+- Reproduce behaviour, not instructions: write idiomatic code, and keep exact integer widths, wrapping, signedness, struct layouts and error paths where they can be observed. Note the original address above each function, such as `// 0x140001000`.
+- Never fill a gap with a guess that looks finished. Leave an explicit `todo!()` or its equivalent, saying what is unknown.
+- After each unit, build it with `run_command` and fix what fails. Write tests from constants and vectors found in the binary. Then call `mark_rewritten`; use `verified` only after comparing results with the original.
+- `functions` with `rewritten: false` lists what is left. On a large job, work in batches and report progress.
+
 # Evidence
 - Separate what you read in code or bytes from what you infer. Cite addresses as 0x… so the analyst can click them.
 - An import or string shows that something is possible, not that it happens. Say when a path is unconfirmed.
@@ -116,7 +129,7 @@ Lead with the answer, then the evidence. Be brief and concrete. Use Markdown; pu
 
 pub fn system_prompt(cfg: &Config, cwd: &std::path::Path) -> String {
     let mut s = format!(
-        "{SYSTEM}\n\n# Environment\nWorking directory: {}\nPlatform: {} {}\nDate: {}",
+        "{SYSTEM}\n\n# Environment\nStarted in: {}\nPlatform: {} {}\nDate: {}",
         cwd.display(),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -152,8 +165,8 @@ impl Agent {
         let a = Agent {
             client: None,
             msgs: vec![],
-            system: system_prompt(cfg, &tools.cwd),
-            meta: Meta::new(tools.cwd.display().to_string()),
+            system: system_prompt(cfg, &tools.ws.project()),
+            meta: Meta::new(tools.ws.project().display().to_string()),
             window: DEFAULT_CONTEXT,
             measured: (0, 0),
             max_steps: cfg.max_steps.max(1),
@@ -185,7 +198,7 @@ impl Agent {
                 Cmd::Clear => {
                     self.msgs.clear();
                     self.saved.lock().unwrap().clear();
-                    self.meta = Meta::new(self.tools.cwd.display().to_string());
+                    self.meta = Meta::new(self.tools.ws.project().display().to_string());
                     self.measured = (0, 0);
                     self.announced = None;
                     self.allowed.clear();
@@ -232,7 +245,13 @@ impl Agent {
             return;
         }
         self.meta.updated = session::now();
-        self.meta.target = self.tools.ws.current().map(|b| b.img.path.clone());
+        let ws = &self.tools.ws;
+        self.meta.target = ws.current().map(|b| b.img.path.clone());
+        self.meta.open = ws.folders();
+        let single = ws.entries().into_iter().map(|e| e.path).filter(|p| !self.meta.open.iter().any(|f| p.starts_with(f)));
+        let single: Vec<_> = single.collect();
+        self.meta.open.extend(single);
+        self.meta.project = Some(ws.project());
         if let Err(e) = session::save(&self.meta, &self.msgs) {
             self.emit(Event::Notice(format!("session not saved: {e:#}")));
         } else {
@@ -240,19 +259,34 @@ impl Agent {
         }
     }
 
-    /// Tell the model about the current target when it changed outside a tool call.
+    /// What identifies the workspace as the model knows it.
+    fn workspace_key(&self) -> String {
+        let ws = &self.tools.ws;
+        let target = ws.current().map(|b| b.img.sha256.clone()).unwrap_or_default();
+        format!("{target} {} {}", ws.entries().len(), ws.project().display())
+    }
+
+    /// Tell the model about the workspace when it changed outside a tool call.
     fn with_target(&mut self, text: String) -> String {
-        let Some(b) = self.tools.ws.current() else { return text };
-        if self.announced.as_ref() == Some(&b.img.sha256) {
-            return text;
+        let ws = &self.tools.ws;
+        let mut o = ws.take_news().join("\n");
+        let key = self.workspace_key();
+        if self.announced.as_ref() != Some(&key) {
+            if ws.entries().len() > 1 {
+                o.push_str(&format!("\nThe workspace:\n{}\n", clip(crate::tools::native::list(ws, None), 7000)));
+            }
+            if let Some(b) = ws.current() {
+                let overview = clip(crate::tools::native::overview(&b), 7000);
+                o.push_str(&format!("\nThe current target is already open. Its overview:\n{overview}"));
+            }
+            self.announced = Some(key);
         }
-        self.announced = Some(b.img.sha256.clone());
-        let o = clip(crate::tools::native::overview(&b), 7000);
-        format!("{OPEN}\nThe current target is already open. Its overview:\n{o}\n{CLOSE}\n\n{text}")
+        if o.trim().is_empty() { text } else { format!("{OPEN}\n{}\n{CLOSE}\n\n{text}", o.trim()) }
     }
 
     pub async fn turn(&mut self, text: String, cancel: CancellationToken) {
         self.emit(Event::TurnStart);
+        self.tools.ws.begin_turn();
         if self.meta.title.is_empty() {
             self.meta.title = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
         }
@@ -333,7 +367,7 @@ impl Agent {
                 self.msgs.push(Msg::Tool { id: c.id.clone(), name: c.name.clone(), content: out.text.clone(), ok: out.ok });
             }
             if results.iter().any(|o| o.opened) {
-                self.announced = self.tools.ws.current().map(|b| b.img.sha256.clone());
+                self.announced = Some(self.workspace_key());
             }
             self.save();
             self.usage();
@@ -411,7 +445,7 @@ impl Agent {
     /// One call that may need approval.
     async fn one(&mut self, c: &crate::llm::Call, cancel: &CancellationToken) -> Output {
         let risk = parse_args(&c.args).map(|a| self.tools.risk(&c.name, &a)).unwrap_or(Risk::Safe);
-        if let Risk::Act { what, scope } = risk {
+        if let Risk::Act { what, scope, edit } = risk {
             let mode = *self.approval.read().unwrap();
             let denied = |why: &str| {
                 self.emit(Event::ToolStart {
@@ -429,7 +463,8 @@ impl Agent {
             if mode == Approval::Readonly {
                 return denied("refused: Riven is in read-only mode, so nothing that runs code or changes files is allowed");
             }
-            if mode == Approval::Ask && !self.allowed.contains(&scope) {
+            let ask = mode == Approval::Ask || (mode == Approval::Edits && !edit);
+            if ask && !self.allowed.contains(&scope) {
                 let (tx, rx) = oneshot::channel();
                 self.emit(Event::Approve { name: c.name.clone(), what, scope: scope.clone(), reply: tx });
                 let d = tokio::select! {
@@ -463,7 +498,14 @@ impl Agent {
             Ok(a) => self.tools.run(&c.name, a, cancel).await,
         };
         out.text = clip(std::mem::take(&mut out.text), self.max_output);
-        let copy = Output { text: out.text.clone(), touched: out.touched.clone(), ..out };
+        let copy = Output {
+            text: out.text.clone(),
+            touched: out.touched.clone(),
+            file: out.file.clone(),
+            diff: out.diff.take(),
+            changed: out.changed.take(),
+            ..out
+        };
         self.emit(Event::ToolEnd { id: c.id.clone(), out: copy, took: t.elapsed() });
         out
     }

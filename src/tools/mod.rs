@@ -1,57 +1,17 @@
 //! The tools the model can call, and who has to agree before they run.
 
+pub mod code;
 pub mod native;
 pub mod system;
 
 use crate::llm::ToolDef;
 use crate::mcp::Hub;
-use crate::re::Binary;
+pub use crate::workspace::Workspace;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::path::PathBuf;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-
-/// The binary under analysis, shared by the agent and the UI.
-#[derive(Default)]
-pub struct Workspace {
-    current: RwLock<Option<Arc<Binary>>>,
-    opened: RwLock<Vec<Arc<Binary>>>,
-}
-
-impl Workspace {
-    pub fn current(&self) -> Option<Arc<Binary>> {
-        self.current.read().unwrap().clone()
-    }
-
-    pub fn need(&self) -> Result<Arc<Binary>> {
-        self.current().ok_or_else(|| anyhow!("no target is open. Call open_target with a path first."))
-    }
-
-    /// Analyse a file and make it current. Reopening an unchanged file is free.
-    pub fn open(&self, path: &Path) -> Result<Arc<Binary>> {
-        let full = std::path::absolute(path)?;
-        let len = std::fs::metadata(&full).map(|m| m.len()).ok();
-        let old = self.opened.read().unwrap().iter().find(|b| b.img.path == full).cloned();
-        if let Some(b) = old.filter(|b| len == Some(b.img.data.len() as u64)) {
-            let same = std::fs::read(&full).is_ok_and(|d| d == b.img.data);
-            if same {
-                *self.current.write().unwrap() = Some(b.clone());
-                return Ok(b);
-            }
-        }
-        let b = Arc::new(Binary::open(&full)?);
-        let mut o = self.opened.write().unwrap();
-        o.retain(|x| x.img.path != full);
-        o.push(b.clone());
-        // Keep a few for quick switching without holding every file ever seen.
-        if o.len() > 4 {
-            o.remove(0);
-        }
-        *self.current.write().unwrap() = Some(b.clone());
-        Ok(b)
-    }
-}
 
 #[derive(Debug, Default)]
 pub struct Output {
@@ -62,6 +22,12 @@ pub struct Output {
     /// Where the UI should look to follow along.
     pub focus: Option<u64>,
     pub opened: bool,
+    /// The binary the addresses belong to.
+    pub file: Option<PathBuf>,
+    /// What a file edit changed, for display.
+    pub diff: Option<String>,
+    /// The file written, and the first line that differs.
+    pub changed: Option<(PathBuf, usize)>,
 }
 
 impl Output {
@@ -112,16 +78,21 @@ pub enum Risk {
     Act {
         /// What the user is agreeing to.
         what: String,
-        /// What "always" covers: one exact command, or one engine tool.
+        /// What "always" covers: one exact command, one engine tool, or all
+        /// edits inside the project.
         scope: String,
+        /// An ordinary edit inside the project folder, which can be undone.
+        edit: bool,
     },
 }
 
 pub struct Tools {
     pub ws: Arc<Workspace>,
     pub mcp: Arc<Hub>,
-    pub cwd: PathBuf,
 }
+
+/// The scope that covers every edit inside the project.
+pub const EDITS: &str = "edits";
 
 fn def(name: &str, description: &str, props: Value, required: &[&str]) -> ToolDef {
     ToolDef {
@@ -134,6 +105,7 @@ fn def(name: &str, description: &str, props: Value, required: &[&str]) -> ToolDe
 impl Tools {
     pub fn defs(&self) -> Vec<ToolDef> {
         let mut v = native::defs();
+        v.extend(code::defs());
         v.extend(system::defs());
         v.extend(self.mcp.defs());
         v
@@ -141,10 +113,25 @@ impl Tools {
 
     pub fn risk(&self, name: &str, args: &Value) -> Risk {
         let a = Args(args);
-        let act = |what: String| Risk::Act { scope: format!("{name}: {what}"), what };
+        let act = |what: String| Risk::Act { scope: format!("{name}: {what}"), what, edit: false };
         match name {
             "run_command" => act(a.opt("command").unwrap_or_default()),
-            "write_file" => act(format!("write {}", a.opt("path").unwrap_or_default())),
+            "write_file" | "edit_file" => match code::plan(&self.ws, name, args) {
+                Ok(e) => {
+                    let edit = self.ws.is_project_file(&e.path);
+                    let scope = if edit { EDITS.into() } else { format!("write {}", e.path.display()) };
+                    let what = code::preview(&self.ws, &e);
+                    let why = if self.ws.has_project() {
+                        "OUTSIDE THE PROJECT FOLDER, OR A HIDDEN FILE"
+                    } else {
+                        "NO PROJECT FOLDER IS SET (/project chooses one)"
+                    };
+                    let what = if edit { what } else { format!("{}\n{why}\n{what}", e.path.display()) };
+                    Risk::Act { what, scope, edit }
+                }
+                // It will fail without changing anything, and say why.
+                Err(_) => Risk::Safe,
+            },
             "patch_bytes" => act(format!("write patched copy {}", a.opt("output").unwrap_or_default())),
             _ => self.mcp.risk(name, args),
         }
@@ -153,13 +140,17 @@ impl Tools {
     /// Run one call. Never fails: problems are reported to the model as text.
     pub async fn run(&self, name: &str, args: Value, cancel: &CancellationToken) -> Output {
         let r = if native::has(name) {
-            let (ws, cwd, name) = (self.ws.clone(), self.cwd.clone(), name.to_string());
+            let (ws, name) = (self.ws.clone(), name.to_string());
             // A panic on a hostile file must not take the session down.
-            tokio::task::spawn_blocking(move || native::run(&ws, &cwd, &name, &args))
+            tokio::task::spawn_blocking(move || native::run(&ws, &name, &args))
                 .await
                 .unwrap_or_else(|e| Err(anyhow!("internal error: {}", panic_text(e))))
+        } else if code::has(name) {
+            let (ws, name) = (self.ws.clone(), name.to_string());
+            let job = tokio::task::spawn_blocking(move || code::run(&ws, &name, &args));
+            job.await.unwrap_or_else(|e| Err(anyhow!("internal error: {}", panic_text(e))))
         } else if system::has(name) {
-            system::run(&self.cwd, name, &args, cancel).await
+            system::run(&self.ws.project(), name, &args, cancel).await
         } else if self.mcp.has(name) {
             self.mcp.run(name, args, cancel).await
         } else {

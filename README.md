@@ -7,8 +7,10 @@
 - **Useful on its own.** Riven parses PE, ELF and Mach-O and disassembles x86, x64 and arm64 without any other tool installed. `shell32.dll`, with 1.9 million instructions, takes about 30 ms to analyse on a desktop PC.
 - **Stronger with engines.** Connect [zword](https://github.com/sai2fast/zword), [REA](https://github.com/morluto/rea) or any other MCP server for decompilation, .NET, Android, firmware and more.
 - **Shows its work.** The code view follows the agent, and the strip at the top marks where in the file it has looked. Click any address to go there.
+- **Works on whole folders.** Open every binary of a program at once. The agent searches across them, and calls lead from one file into the next.
+- **Writes code.** It can rewrite a function, a library or a program in Rust or any other language, with diffs, undo and progress tracking.
 - **Remembers.** Names, comments and findings are saved per file hash, and appear in every later disassembly.
-- **Asks first.** Nothing that runs a command or changes a file happens without your approval.
+- **Asks first.** By default, nothing that runs a command or changes a file happens without your approval.
 
 ## Install
 
@@ -38,11 +40,52 @@ Riven asks for a model the first time and remembers it. You can also browse a bi
 | `/` and `@` | Commands, and mentioning a function |
 | Ctrl+P | Command palette, with ready-made questions |
 | Ctrl+O | Expand tool output |
-| Shift+Tab | Switch approval mode |
+| Shift+Tab | Switch [approval mode](#approval-modes) |
 | Esc | Interrupt |
 | F1 | All keys and commands |
 
 Drag to select and copy. Drop a file on the terminal and press Enter to open it.
+
+## Workspaces
+
+Open several files, or a folder. Riven finds the PE, ELF and Mach-O binaries in it and analyses them in parallel:
+
+```sh
+riven C:\samples\game\bin          # a folder
+riven app.exe core.dll render.dll   # several files
+```
+
+`/open` adds more at any time. The **Files** view lists the binaries and your code: Enter opens one, `/` filters, and Del removes a binary from the workspace without touching the file. In the Code view, Enter on an imported function continues in the file that implements it, and `b` comes back.
+
+![The Files view next to a finished rewrite](assets/workspace.svg)
+
+Very large folders are fine: all of `System32` (about 2,800 binaries) takes a few seconds and about 2 GB of memory. The largest files beyond that are analysed only when something asks for them.
+
+## Writing code
+
+Ask for what you want, for example:
+
+> Rewrite core.dll in Rust as a cdylib with the same exports, with unit tests.
+
+Code goes to the **project folder**: the first folder you open, or the one you choose with `/project` or `--project`. Each change is shown as a diff. `/undo` takes back the file changes of the last turn, though not the effects of commands.
+
+Riven records which functions have been rewritten and where, and shows the share per binary. This is kept with the binary, so a long rewrite can continue in later sessions. The model marks its own progress, and `verified` means it says it compared behaviour with the original. Check that yourself before you rely on it.
+
+## Approval modes
+
+| Mode | Project code | Commands and other files |
+|---|---|---|
+| `ask` (default) | asks | asks |
+| `edits` | writes without asking | asks |
+| `readonly` | refuses | refuses |
+| `unrestricted` | writes without asking | **runs without asking** |
+
+Switch with Shift+Tab or `/approval`, or start with `--allow-edits` or `--unrestricted`.
+
+> [!WARNING]
+> In unrestricted mode the model can run any command and change or delete any file your account can reach. Text hidden in a target can try to misuse that. Use it only with files you trust or in a virtual machine. Riven asks you to confirm it, and shows a red marker while it is on.
+
+Files in hidden folders such as `.git`, and anything outside the project folder, are never covered by `edits`. The binaries under analysis are never overwritten in any mode by the file tools, but a command could still change them.
 
 ## Providers
 
@@ -77,6 +120,7 @@ An engine with more than 32 tools, such as REA, is offered to the model through 
 
 ```sh
 riven run "Where does this program check its licence?" -t app.exe   # answer on standard output
+riven run "Rewrite core.dll in Rust" -t . --allow-edits             # a folder, writing code
 riven analyze app.exe                                               # overview, no model
 riven tool xrefs '{"target": "CreateFileW"}' -t app.exe             # one tool, no model
 riven doctor                                                        # check providers and engines
@@ -88,7 +132,7 @@ riven doctor                                                        # check prov
 
 ```toml
 provider = "work"
-approval = "ask"            # ask, readonly or auto
+approval = "ask"            # ask, edits, readonly or unrestricted
 theme = "rift"              # rift, abyss, phosphor or bone
 motion = true               # animations
 max_steps = 100             # model calls per turn before pausing
@@ -114,10 +158,10 @@ Set `RIVEN_HOME` to keep configuration and data in one folder.
 
 ## Safety
 
-- Riven never runs the target by itself. Commands, file writes and patches need your approval, and patches always go to a new file.
+- Riven tells the model never to run the target unless you ask. Commands, file writes and patches follow the [approval mode](#approval-modes), and patches always go to a new file.
 - An engine's tools run without asking only if the engine declares them read-only, or non-destructive and local.
 - Text inside a target can try to give the model instructions. Riven tells the model to treat it as data, and removes control characters before showing it. That lowers the risk but does not remove it, so read a command before you approve it.
-- Approved commands run with your own permissions, not in a sandbox. Use a virtual machine for malware.
+- Commands run with your own permissions, not in a sandbox. Use a virtual machine for malware.
 - What the agent reads from a target, including its path, is sent to your model provider. Use a local model for confidential files.
 - Keys entered in the UI are stored as plain text in `credentials.json`. Environment variables avoid that.
 

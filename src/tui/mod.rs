@@ -3,6 +3,7 @@
 pub mod app;
 pub mod art;
 pub mod editor;
+pub mod files;
 pub mod highlight;
 pub mod inspector;
 pub mod markdown;
@@ -32,10 +33,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::unbounded_channel;
 
 pub struct Options {
-    pub target: Option<PathBuf>,
+    pub targets: Vec<PathBuf>,
+    pub project: Option<PathBuf>,
     pub provider: Option<String>,
     pub model: Option<String>,
-    pub yolo: bool,
+    pub approval: Option<Approval>,
     pub resume: Option<(Meta, Vec<Msg>)>,
 }
 
@@ -46,14 +48,17 @@ const TICK: Duration = Duration::from_millis(40);
 
 pub async fn run(cfg: Config, o: Options) -> Result<()> {
     let cwd = std::env::current_dir()?;
-    let target = o.target.map(|t| cwd.join(t));
+    let targets: Vec<PathBuf> = o.targets.iter().map(|t| cwd.join(t)).collect();
     let from_session = o.resume.as_ref().and_then(|r| r.0.target.clone());
-    let hub = Hub::start(&cfg.mcp, Places { cwd: cwd.clone(), target: target.clone().or(from_session) });
-    let tools = Arc::new(Tools { ws: Arc::new(Workspace::default()), mcp: hub.clone(), cwd });
+    let hub = Hub::start(&cfg.mcp, Places { cwd: cwd.clone(), target: targets.first().cloned().or(from_session) });
+    let tools = Arc::new(Tools { ws: Arc::new(Workspace::new(cwd.clone())), mcp: hub.clone() });
     let (atx, mut arx) = unbounded_channel();
     let (agent, shared) = Agent::new(&cfg, tools.clone(), atx);
-    if o.yolo {
-        *shared.approval.write().unwrap() = Approval::Auto;
+    if let Some(p) = &o.project {
+        tools.ws.set_project(p)?;
+    }
+    if let Some(a) = o.approval {
+        *shared.approval.write().unwrap() = a;
     }
     let (cmd, crx) = unbounded_channel();
     tokio::spawn(agent.serve(crx));
@@ -75,8 +80,8 @@ pub async fn run(cfg: Config, o: Options) -> Result<()> {
     if let Some((m, v)) = o.resume {
         app.resume(m, v);
     }
-    if let Some(p) = target {
-        app.open(&p.to_string_lossy());
+    if !targets.is_empty() {
+        app.open(targets, None);
     }
 
     let screen = Screen::enter(mouse)?;

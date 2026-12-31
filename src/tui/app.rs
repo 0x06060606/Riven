@@ -3,8 +3,9 @@
 
 use super::art::{self, Strip};
 use super::editor::Editor;
+use super::files::{self, Files};
 use super::inspector::{self, Inspector, Tab};
-use super::overlay::{Act, Approval, Ask, Item, Picker, Prompt};
+use super::overlay::{Act, Approval, Ask, Confirm, Item, Picker, Prompt};
 use super::text::{clean, count, duration, fit, width};
 use super::theme::{THEMES, Theme, by_name, c, mix};
 use super::transcript::{Block, Tool, Transcript, shimmer, title};
@@ -21,6 +22,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,7 +32,13 @@ use tokio_util::sync::CancellationToken;
 /// Everything that reaches the UI from other tasks.
 pub enum Ui {
     Agent(Event),
-    Opened(PathBuf, Result<Arc<Binary>, String>),
+    /// Files and folders were found; analysis of folders goes on.
+    Opened(Result<(), String>),
+    /// One more binary is ready.
+    Progress,
+    Analysed,
+    /// The project's text files.
+    Listing(Vec<(PathBuf, u64)>),
     Models(String, Result<Vec<ModelInfo>, String>),
     Window(Arc<Client>, usize),
     /// Local model servers that answered.
@@ -39,14 +47,17 @@ pub enum Ui {
 }
 
 pub const COMMANDS: &[(&str, &str, &str)] = &[
-    ("open", "<path>", "Analyse a binary and make it the target"),
+    ("open", "<path>", "Open a binary, or a folder of them"),
+    ("files", "", "Show the workspace: binaries and code"),
+    ("project", "[folder]", "Choose the folder code is written to"),
+    ("undo", "", "Take back the file changes of the last turn"),
     ("model", "[id]", "Choose a model"),
     ("provider", "[id]", "Choose a provider"),
     ("key", "", "Set the API key for the current provider"),
     ("new", "", "Start a new conversation"),
     ("sessions", "", "Resume an earlier conversation"),
     ("compact", "", "Summarise the conversation to free up context"),
-    ("approval", "[ask|auto|readonly]", "Choose what may run without asking"),
+    ("approval", "[ask|edits|readonly|unrestricted]", "Choose what may run without asking"),
     ("goto", "<address or name>", "Show a place in the inspector"),
     ("engines", "", "Show connected engines"),
     ("theme", "[name]", "Change colours"),
@@ -78,8 +89,8 @@ const KEYS: &str = "\
 
 | Key | Action |
 |---|---|
-| 1 to 6, ←, → | Switch view |
-| Enter | Follow the selected address |
+| 1 to 7, ←, → | Switch view |
+| Enter | Open the file, or follow the address, also into other files |
 | b | Go back |
 | / | Filter functions or strings |
 | x | References to the selection |
@@ -87,6 +98,7 @@ const KEYS: &str = "\
 | a | Ask about the selection |
 | d | Show as hex |
 | y | Copy the address |
+| Del | Remove a binary from the workspace |
 | f | Follow the agent on or off |
 
 Click any address in the conversation to open it. Drag to select and copy.";
@@ -125,13 +137,23 @@ pub struct App {
     prompt: Option<Prompt>,
     approvals: std::collections::VecDeque<Approval>,
     strip: Option<Strip>,
+    /// The binary on show. The agent's current target can be another one.
+    view: Option<Arc<Binary>>,
+    /// Inspector state of the other binaries.
+    desk: HashMap<PathBuf, (Strip, Inspector)>,
+    /// Binaries left by following a link into another one.
+    trail: Vec<PathBuf>,
+    files: Files,
+    confirm: Option<Confirm>,
+    /// Where Riven was started; /open is relative to it.
+    cwd: PathBuf,
     provider: Option<String>,
     client: Option<Arc<Client>>,
     window: usize,
     usage: Usage,
     context: usize,
     work: Option<Work>,
-    opening: Option<PathBuf>,
+    opening: Option<String>,
     local: Vec<String>,
     born: Instant,
     pub motion: bool,
@@ -165,7 +187,8 @@ impl App {
         let theme = state.theme.as_deref().or(cfg.theme.as_deref()).and_then(by_name).unwrap_or(&THEMES[0]);
         let mut input = Editor::default();
         input.history = state.history.clone();
-        App {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| tools.ws.project());
+        let mut app = App {
             motion: cfg.motion,
             theme,
             input,
@@ -183,6 +206,12 @@ impl App {
             prompt: None,
             approvals: Default::default(),
             strip: None,
+            view: None,
+            desk: HashMap::new(),
+            trail: vec![],
+            files: Files::default(),
+            confirm: None,
+            cwd,
             provider: None,
             client: None,
             window: crate::agent::DEFAULT_CONTEXT,
@@ -205,12 +234,26 @@ impl App {
             models: vec![],
             shown: vec![],
             last_key: Instant::now(),
+        };
+        if *app.shared.approval.read().unwrap() == config::Approval::Unrestricted {
+            app.fail(config::UNRESTRICTED_WARNING);
         }
+        app.list_files();
+        app
+    }
+
+    /// The binary on show.
+    fn bin(&self) -> Option<Arc<Binary>> {
+        self.view.clone()
     }
 
     /// Whether typed characters are text right now, rather than shortcuts.
     pub fn takes_text(&self) -> bool {
-        self.prompt.is_some() || self.picker.is_some() || (self.approvals.is_empty() && (!self.side_focus || self.insp.filtering))
+        self.prompt.is_some()
+            || self.picker.is_some()
+            || (self.confirm.is_none()
+                && self.approvals.is_empty()
+                && (!self.side_focus || self.insp.filtering || self.files.filtering))
     }
 
     fn secs(&self) -> f32 {
@@ -243,22 +286,107 @@ impl App {
 
     // ---- target ------------------------------------------------------------
 
-    pub fn open(&mut self, path: &str) {
-        let p = self.tools.cwd.join(path.trim().trim_matches(['"', '\'']));
-        self.opening = Some(p.clone());
+    /// Open files and folders. `target` becomes the current one afterwards.
+    pub fn open(&mut self, paths: Vec<PathBuf>, target: Option<PathBuf>) {
+        let paths: Vec<PathBuf> = paths.iter().map(|p| self.cwd.join(p)).collect();
+        let name = |p: &PathBuf| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+        self.opening = paths.first().map(name);
+        if paths.iter().any(|p| p.is_dir()) {
+            self.insp.tab = Tab::Files;
+        }
         let (ws, tx) = (self.tools.ws.clone(), self.tx.clone());
         tokio::task::spawn_blocking(move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ws.open(&p)));
-            let r = r.unwrap_or_else(|_| Err(anyhow::anyhow!("the analysis crashed on this file")));
-            let _ = tx.send(Ui::Opened(p, r.map_err(|e| format!("{e:#}"))));
+            for p in &paths {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if p.is_dir() {
+                        return match ws.add_folder(p)? {
+                            0 => anyhow::bail!("no binaries found in {}; it is the project folder now", p.display()),
+                            _ => Ok(()),
+                        };
+                    }
+                    ws.open(p).map(|_| ())
+                }));
+                let r = r.unwrap_or_else(|_| Err(anyhow::anyhow!("the analysis crashed on {}", p.display())));
+                let _ = tx.send(Ui::Opened(r.map_err(|e| format!("{e:#}"))));
+            }
+            if let Some(t) = target {
+                let _ = ws.open(&t);
+                let _ = tx.send(Ui::Progress);
+            }
+            ws.analyse(|| drop(tx.send(Ui::Progress)));
+            let _ = tx.send(Ui::Analysed);
         });
     }
 
-    fn adopt(&mut self, b: &Arc<Binary>) {
-        self.strip = Some(Strip::new(b));
-        let follow = self.insp.follow;
-        self.insp = Inspector::default();
+    /// Paths given to /open, or typed by dropping files on the terminal.
+    fn paths(&self, s: &str) -> Vec<PathBuf> {
+        let whole = s.trim().trim_matches(['"', '\'']);
+        if self.cwd.join(whole).exists() {
+            return vec![whole.into()];
+        }
+        let mut v = vec![];
+        let (mut cur, mut quote) = (String::new(), None);
+        for ch in s.chars() {
+            match (ch, quote) {
+                (c, Some(q)) if c == q => quote = None,
+                ('"' | '\'', None) => quote = Some(ch),
+                (c, None) if c.is_whitespace() => v.push(std::mem::take(&mut cur)),
+                (c, _) => cur.push(c),
+            }
+        }
+        v.push(cur);
+        v.into_iter().filter(|p| !p.is_empty()).map(PathBuf::from).collect()
+    }
+
+    /// Put a binary on show, keeping the place in the one shown before.
+    fn show(&mut self, b: &Arc<Binary>) {
+        if self.view.as_ref().is_some_and(|v| Arc::ptr_eq(v, b)) {
+            return;
+        }
+        let (tab, follow) = (self.insp.tab, self.insp.follow);
+        if let (Some(old), Some(strip)) = (self.view.take(), self.strip.take())
+            && old.img.path != b.img.path
+        {
+            self.desk.insert(old.img.path.clone(), (strip, std::mem::take(&mut self.insp)));
+        }
+        // State kept for an older version of the file does not fit the new one.
+        let known = self.desk.remove(&b.img.path).filter(|d| d.0.fits(b));
+        let (strip, insp) = known.unwrap_or_else(|| (Strip::new(b), Inspector::default()));
+        (self.strip, self.insp) = (Some(strip), insp);
         self.insp.follow = follow;
+        if tab == Tab::Files || self.insp.tab == Tab::Files {
+            self.insp.tab = tab;
+        }
+        self.view = Some(b.clone());
+    }
+
+    /// Show the agent's target if nothing else is on show.
+    fn sync(&mut self) {
+        if self.view.is_none()
+            && let Some(b) = self.tools.ws.current()
+        {
+            self.show(&b);
+        }
+    }
+
+    fn list_files(&self) {
+        let (ws, tx) = (self.tools.ws.clone(), self.tx.clone());
+        if !ws.has_project() {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || drop(tx.send(Ui::Listing(ws.project_files(3000)))));
+        }
+    }
+
+    /// Go to a place in another binary.
+    fn goto_in(&mut self, path: &std::path::Path, va: u64) {
+        let Some(b) = self.tools.ws.ready().into_iter().find(|b| b.img.path == path) else { return };
+        if let Some(v) = self.view.as_ref().filter(|v| v.img.path != b.img.path) {
+            self.trail.push(v.img.path.clone());
+        }
+        self.show(&b);
+        self.goto(va);
     }
 
     // ---- provider and model ------------------------------------------------
@@ -441,6 +569,8 @@ impl App {
                             out: None,
                             took: Duration::ZERO,
                             started: Instant::now(),
+                            file: None,
+                            diff: past_diff(&x.name, &crate::tools::parse_args(&x.args).unwrap_or_default()),
                         }));
                     }
                 }
@@ -455,15 +585,24 @@ impl App {
                 t.out = Some(("interrupted".into(), false));
             }
         }
-        if let Some(t) = &meta.target
-            && self.tools.ws.current().is_none_or(|b| b.img.path != *t)
+        if let Some(p) = &meta.project
+            && p.is_dir()
+            && p != std::path::Path::new(&meta.cwd)
         {
-            if t.exists() {
-                self.open(&t.to_string_lossy());
-            } else {
-                self.say(format!("the target {} is no longer there", t.display()));
-            }
+            let _ = self.tools.ws.set_project(p);
         }
+        let mut paths = meta.open.clone();
+        if paths.is_empty() {
+            paths.extend(meta.target.clone());
+        }
+        let (here, gone): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.exists());
+        for p in gone {
+            self.say(format!("{} is no longer there", p.display()));
+        }
+        if !here.is_empty() {
+            self.open(here, meta.target.clone().filter(|t| t.exists()));
+        }
+        self.list_files();
         self.toast(format!("resumed: {}", fit(&meta.title, 50)));
         let _ = self.cmd.send(Cmd::Load(Box::new(meta), msgs));
     }
@@ -488,15 +627,13 @@ impl App {
             let args = rest[name.len()..].trim().to_string();
             return self.command(name, &args);
         }
-        // Dropping a file on a terminal types its path.
-        let path = raw.trim_matches(['"', '\'']);
-        if !raw.contains('\n')
-            && path.len() > 2
-            && std::path::Path::new(path).is_absolute()
-            && std::path::Path::new(path).is_file()
-        {
-            self.input.take();
-            return self.open(path);
+        // Dropping files on a terminal types their paths.
+        if !raw.contains('\n') {
+            let v = self.paths(&raw);
+            if v.iter().all(|p| p.is_absolute() && p.exists()) {
+                self.input.take();
+                return self.open(v, None);
+            }
         }
         if self.client.is_none() {
             // Keep the text so nothing typed is lost.
@@ -517,7 +654,33 @@ impl App {
     pub fn command(&mut self, name: &str, args: &str) {
         match name {
             "open" if args.is_empty() => self.input.set("/open "),
-            "open" => self.open(args),
+            "open" => self.open(self.paths(args), None),
+            "files" => {
+                self.panel = true;
+                self.insp.tab = Tab::Files;
+                self.files.viewer = None;
+                self.side_focus = true;
+            }
+            "project" if args.is_empty() => self.say(format!("code goes to {}", self.tools.ws.project().display())),
+            "project" => {
+                let p = self.cwd.join(args.trim_matches('"'));
+                match self.tools.ws.set_project(&p) {
+                    Ok(p) => {
+                        self.say(format!("code goes to {}", p.display()));
+                        self.list_files();
+                    }
+                    Err(e) => self.fail(format!("{e:#}")),
+                }
+            }
+            "undo" if self.work.is_some() => self.toast("wait for the current turn, or press Esc to stop it"),
+            "undo" => {
+                match self.tools.ws.undo() {
+                    Ok(v) => self.say(format!("{}\nEffects of commands are not undone.", v.join("\n"))),
+                    Err(e) => self.toast(e.to_string()),
+                }
+                self.files.viewer = None;
+                self.list_files();
+            }
             "model" if self.provider.is_none() => self.pick_provider(),
             "model" if args.is_empty() => self.pick_model(),
             "model" => self.use_model(args),
@@ -562,13 +725,14 @@ impl App {
                 use config::Approval as A;
                 let to = match args {
                     "ask" => A::Ask,
-                    "auto" => A::Auto,
+                    "edits" => A::Edits,
+                    "unrestricted" | "auto" => A::Unrestricted,
                     "readonly" | "read-only" => A::Readonly,
                     _ => return self.cycle_approval(),
                 };
                 self.set_approval(to);
             }
-            "goto" => match self.tools.ws.current() {
+            "goto" => match self.bin() {
                 Some(b) => match b.resolve(args) {
                     Ok(a) => self.goto(a),
                     Err(e) => self.toast(e.to_string()),
@@ -622,28 +786,38 @@ impl App {
     }
 
     pub fn set_approval(&mut self, a: config::Approval) {
+        use config::Approval as A;
+        if a == A::Unrestricted {
+            self.confirm = Some(Confirm {
+                title: "Turn off all approvals?".into(),
+                text: config::UNRESTRICTED_WARNING.replacen("is on", "removes every safeguard", 1),
+            });
+            return;
+        }
         *self.shared.approval.write().unwrap() = a;
         self.toast(match a {
-            config::Approval::Ask => "asks before running commands or changing files",
-            config::Approval::Readonly => "read-only: commands and file changes are refused",
-            config::Approval::Auto => "auto: commands and file changes run WITHOUT asking",
+            A::Ask => "asks before running commands or changing files",
+            A::Edits => "writes project code without asking; asks before commands",
+            A::Readonly => "read-only: commands and file changes are refused",
+            A::Unrestricted => "",
         });
     }
 
     fn cycle_approval(&mut self) {
         use config::Approval as A;
         let next = match *self.shared.approval.read().unwrap() {
-            A::Ask => A::Auto,
-            A::Auto => A::Readonly,
-            A::Readonly => A::Ask,
+            A::Ask => A::Edits,
+            A::Edits => A::Readonly,
+            A::Readonly => A::Unrestricted,
+            A::Unrestricted => A::Ask,
         };
         self.set_approval(next);
     }
 
     fn export(&mut self, args: &str) {
-        let b = self.tools.ws.current();
+        let b = self.bin();
         let name = b.as_ref().map_or("session".into(), |b| b.img.file_name().replace(['.', ' '], "-"));
-        let path = self.tools.cwd.join(if args.is_empty() { format!("riven-{name}-{}.md", session::now()) } else { args.into() });
+        let path = self.cwd.join(if args.is_empty() { format!("riven-{name}-{}.md", session::now()) } else { args.into() });
         let mut s = format!("# Riven: {name}\n\n");
         if let Some(b) = &b {
             s.push_str(&format!("- file: `{}`\n- kind: {}\n- sha256: `{}`\n\n", b.img.path.display(), b.img.kind, b.img.sha256));
@@ -685,7 +859,7 @@ impl App {
     }
 
     fn goto(&mut self, va: u64) {
-        if let Some(b) = self.tools.ws.current() {
+        if let Some(b) = self.bin() {
             if self.insp.goto(&b, va) {
                 self.panel = true;
             } else {
@@ -705,6 +879,7 @@ impl App {
             Act::Model(m) => self.use_model(&m),
             Act::Theme(t) => self.set_theme(t),
             Act::Goto(a) => self.goto(a),
+            Act::GotoIn(p, a) => self.goto_in(&p, a),
             Act::Session(id) => match session::load(&id) {
                 Ok((m, v)) => self.resume(m, v),
                 Err(e) => self.fail(format!("{e:#}")),
@@ -721,7 +896,7 @@ impl App {
                 act: if a.starts_with('<') { Act::Fill(format!("/{n} ")) } else { Act::Command(n.to_string()) },
             })
             .collect();
-        if let Some(b) = self.tools.ws.current() {
+        if let Some(b) = self.bin() {
             let ask = |l: &str, q: &str| Item { label: l.into(), detail: "ask Riven".into(), act: Act::Fill(q.into()) };
             v.push(ask(
                 "Explain what this binary does",
@@ -754,18 +929,31 @@ impl App {
     pub fn on(&mut self, m: Ui) {
         match m {
             Ui::Agent(e) => self.agent(e),
-            Ui::Opened(p, r) => {
-                if self.opening.as_ref() == Some(&p) {
-                    self.opening = None;
-                }
+            Ui::Opened(r) => {
                 match r {
-                    Ok(b) => {
-                        self.adopt(&b);
-                        self.toast(format!("{} functions in {}", b.an.functions.len(), duration(b.took)));
+                    // A file opened by hand is what the analyst wants to see.
+                    Ok(()) => {
+                        if let Some(b) = self.tools.ws.current() {
+                            self.show(&b);
+                        }
                     }
                     Err(e) => self.fail(e),
                 }
+                self.list_files();
             }
+            Ui::Progress => self.sync(),
+            Ui::Analysed => {
+                self.opening = None;
+                self.sync();
+                let (_, all) = self.tools.ws.progress();
+                if let Some(b) = self.bin() {
+                    self.toast(match all {
+                        0 | 1 => format!("{} functions in {}", b.an.functions.len(), duration(b.took)),
+                        n => format!("{n} binaries ready"),
+                    });
+                }
+            }
+            Ui::Listing(v) => self.files.code = v,
             Ui::Models(id, r) if self.provider.as_deref() == Some(&id) => {
                 let picking = self.picker.as_ref().is_some_and(|p| p.title.starts_with("Model"));
                 match r {
@@ -857,30 +1045,57 @@ impl App {
             Event::ToolStart { id, name, args } => {
                 let (_, n) = title(&name, &args);
                 self.doing(format!("running {n}"));
-                self.talk.push(Block::Tool(Tool { id, name, args, out: None, took: Duration::ZERO, started: Instant::now() }));
+                self.talk.push(Block::Tool(Tool {
+                    id,
+                    name,
+                    args,
+                    out: None,
+                    took: Duration::ZERO,
+                    started: Instant::now(),
+                    file: None,
+                    diff: None,
+                }));
             }
             Event::ToolEnd { id, out, took } => {
                 self.doing("waiting for the model");
-                if let Some(b) = self.tools.ws.current() {
-                    if out.opened {
-                        self.adopt(&b);
+                let free = self.insp.follow && !self.side_focus;
+                if out.opened {
+                    if let Some(b) = self.tools.ws.current() {
+                        self.show(&b);
                     }
+                    self.list_files();
+                } else if let Some(p) = out.file.as_ref().filter(|_| free && out.focus.is_some())
+                    && let Some(b) = self.tools.ws.ready().into_iter().find(|b| b.img.path == *p)
+                {
+                    self.show(&b);
+                }
+                let shown = self.bin().filter(|b| out.file.as_ref().is_none_or(|p| *p == b.img.path));
+                let kind = self.talk.items.iter().rev().find_map(|i| match &i.block {
+                    Block::Tool(t) if t.id == id && t.out.is_none() => Some(t.name.clone()),
+                    _ => None,
+                });
+                let kind = kind.unwrap_or_default();
+                if let Some(b) = shown {
                     if let Some(s) = &mut self.strip {
                         s.touch(&b, &out.touched);
                     }
-                    let renamed = self
-                        .talk
-                        .items
-                        .iter()
-                        .rev()
-                        .any(|i| matches!(&i.block, Block::Tool(t) if t.id == id && t.out.is_none() && t.name == "annotate"));
-                    if renamed {
+                    if matches!(kind.as_str(), "annotate" | "mark_rewritten") {
                         self.insp.refresh(&b);
                     }
-                    if let Some(a) = out.focus.filter(|_| self.insp.follow && !self.side_focus) {
+                    if let Some(a) = out.focus.filter(|_| free && kind != "mark_rewritten") {
                         self.insp.goto(&b, a);
                     }
                 }
+                if let Some((p, line)) = &out.changed {
+                    self.list_files();
+                    if free && self.files.view(p, *line).is_ok() {
+                        self.insp.tab = Tab::Files;
+                    }
+                }
+                if kind == "run_command" {
+                    self.list_files();
+                }
+                self.talk.enrich(&id, out.file, out.diff);
                 self.talk.finish_tool(&id, out.text, out.ok, took);
             }
             Event::Approve { name, what, scope, reply } => {
@@ -936,8 +1151,12 @@ impl App {
     /// the line breaks.
     pub fn paste_raw(&mut self, s: &str) {
         self.last_key = Instant::now();
-        if self.insp.filtering && self.side_focus {
-            if let Some(b) = self.tools.ws.current() {
+        if self.side_focus && self.files.filtering && self.insp.tab == Tab::Files {
+            for ch in s.chars().filter(|c| *c != '\n') {
+                self.files.key(&self.tools.ws, KeyEvent::from(KeyCode::Char(ch)), 1);
+            }
+        } else if self.insp.filtering && self.side_focus {
+            if let Some(b) = self.bin() {
                 for ch in s.chars().filter(|c| *c != '\n') {
                     self.insp.key(&b, KeyEvent::from(KeyCode::Char(ch)));
                 }
@@ -978,7 +1197,7 @@ impl App {
             let p = p.trim_start_matches('"');
             let cut = p.rfind(['/', '\\']).map_or(0, |i| i + 1);
             let (dir, part) = (&p[..cut], p[cut..].to_lowercase());
-            let mut v: Vec<(String, String)> = std::fs::read_dir(self.tools.cwd.join(dir))
+            let mut v: Vec<(String, String)> = std::fs::read_dir(self.cwd.join(dir))
                 .into_iter()
                 .flatten()
                 .flatten()
@@ -1000,7 +1219,7 @@ impl App {
         }
         let start = head.rfind(char::is_whitespace).map_or(0, |i| i + head[i..].chars().next().unwrap().len_utf8());
         if let Some(q) = head[start..].strip_prefix('@')
-            && let Some(b) = self.tools.ws.current()
+            && let Some(b) = self.bin()
         {
             let mut v: Vec<(i32, (String, String))> =
                 b.an.functions
@@ -1042,6 +1261,23 @@ impl App {
         // Someone typing a sentence when an approval appears must not answer it.
         let deliberate = self.last_key.elapsed() > Duration::from_millis(600);
         self.last_key = Instant::now();
+        if self.confirm.is_some() {
+            match k.code {
+                KeyCode::Char('y' | 'Y') if !deliberate => self.toast("pause for a moment, then press y again"),
+                KeyCode::Char('y' | 'Y') => {
+                    self.confirm = None;
+                    *self.shared.approval.write().unwrap() = config::Approval::Unrestricted;
+                    self.fail(config::UNRESTRICTED_WARNING);
+                }
+                KeyCode::Esc | KeyCode::Char('n' | 'N') | KeyCode::Enter | KeyCode::BackTab => {
+                    self.confirm = None;
+                    *self.shared.approval.write().unwrap() = config::Approval::Ask;
+                    self.toast("asks before running commands or changing files");
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some(p) = &mut self.prompt {
             match k.code {
                 KeyCode::Esc => self.prompt = None,
@@ -1164,14 +1400,45 @@ impl App {
     }
 
     fn side_key(&mut self, k: KeyEvent) {
-        if k.code == KeyCode::Tab && !self.insp.filtering {
+        if k.code == KeyCode::Tab && !self.insp.filtering && !self.files.filtering {
             self.side_focus = false;
             return;
         }
-        let Some(b) = self.tools.ws.current() else {
-            self.side_focus = false;
+        if self.insp.tab == Tab::Files {
+            let page = self.insp.body().height.saturating_sub(2).max(1) as isize;
+            let ask = self.files.key(&self.tools.ws, k, page);
+            if ask != files::Ask::Pass {
+                return self.files_ask(ask);
+            }
+        }
+        let Some(b) = self.bin() else {
+            // Nothing to act on, but the tabs still work.
+            match k.code {
+                KeyCode::Char(d @ '1'..='7') => self.insp.tab = inspector::TABS[d as usize - '1' as usize].0,
+                KeyCode::Left | KeyCode::Right => {}
+                _ => self.side_focus = false,
+            }
             return;
         };
+        if !self.insp.filtering {
+            // A call to an import whose module is open continues in that module.
+            if k.code == KeyCode::Enter
+                && let Some((o, va)) = self
+                    .insp
+                    .code_target()
+                    .and_then(|t| crate::workspace::Workspace::import_at(&b, t))
+                    .and_then(|i| self.tools.ws.implementation(&b, i))
+            {
+                return self.goto_in(&o.img.path.clone(), va);
+            }
+            if matches!(k.code, KeyCode::Backspace | KeyCode::Char('b'))
+                && !self.insp.can_go_back()
+                && let Some(p) = self.trail.pop()
+                && let Some(o) = self.tools.ws.ready().into_iter().find(|o| o.img.path == p)
+            {
+                return self.show(&o);
+            }
+        }
         match self.insp.key(&b, k) {
             inspector::Ask::Nothing => {}
             inspector::Ask::Leave => self.side_focus = false,
@@ -1194,7 +1461,7 @@ impl App {
                 });
             }
             inspector::Ask::Xrefs(a) => {
-                let items: Vec<Item> = b
+                let mut items: Vec<Item> = b
                     .refs(a)
                     .iter()
                     .map(|x| {
@@ -1206,9 +1473,56 @@ impl App {
                         }
                     })
                     .collect();
+                for (o, refs) in self.tools.ws.importers(&b, a) {
+                    items.extend(refs.iter().map(|x| Item {
+                        label: format!("{} · {}", o.img.file_name(), o.place(x.from)),
+                        detail: format!("{:<5} {:#x}", x.kind.name(), x.from),
+                        act: Act::GotoIn(o.img.path.clone(), x.from),
+                    }));
+                }
                 let mut p = Picker::new(format!("References to {}", b.place(a)), items);
                 p.note = "no references found".into();
                 self.picker = Some(p);
+            }
+        }
+    }
+
+    fn files_ask(&mut self, a: files::Ask) {
+        match a {
+            files::Ask::Nothing | files::Ask::Pass => {}
+            files::Ask::Leave => self.side_focus = false,
+            files::Ask::Copy(s) => {
+                self.toast(format!("copied {}", fit(&s, 60)));
+                self.clipboard = Some(s);
+            }
+            files::Ask::Mention(s) => {
+                self.side_focus = false;
+                self.input.insert(&format!("{s} "));
+            }
+            files::Ask::Target(p) => {
+                self.insp.tab = Tab::Files;
+                match self.tools.ws.ready().into_iter().find(|b| b.img.path == p) {
+                    // Ready already: switch at once, then make it the target.
+                    Some(b) => {
+                        self.show(&b);
+                        self.insp.tab = Tab::Map;
+                        self.tools.ws.target(b);
+                    }
+                    None => self.open(vec![p], None),
+                }
+            }
+            files::Ask::Remove(p) => {
+                if let Ok(name) = self.tools.ws.close(&p.to_string_lossy()) {
+                    self.toast(format!("removed {name} from the workspace; the file is untouched"));
+                }
+                self.desk.remove(&p);
+                self.trail.retain(|t| *t != p);
+                if self.view.as_ref().is_some_and(|v| v.img.path == p) {
+                    (self.view, self.strip) = (None, None);
+                    self.insp = Inspector::default();
+                    self.insp.tab = Tab::Files;
+                    self.sync();
+                }
             }
         }
     }
@@ -1224,10 +1538,11 @@ impl App {
                 Err(e) => self.fail(format!("{e:#}")),
             },
             Ask::Rename(a) => {
-                let args = serde_json::json!({"target": format!("{a:#x}"), "name": s});
-                match native::run(&self.tools.ws, &self.tools.cwd, "annotate", &args) {
+                let file = self.bin().map(|b| b.img.path.display().to_string());
+                let args = serde_json::json!({"target": format!("{a:#x}"), "name": s, "file": file});
+                match native::run(&self.tools.ws, "annotate", &args) {
                     Ok(_) => {
-                        if let Some(b) = self.tools.ws.current() {
+                        if let Some(b) = self.bin() {
                             self.insp.refresh(&b);
                         }
                     }
@@ -1257,13 +1572,14 @@ impl App {
             }
             return;
         }
-        if self.prompt.is_some() {
+        if self.prompt.is_some() || self.confirm.is_some() {
             return;
         }
         let side = self.areas.side.contains(at);
         if wheel != 0 {
             self.drag = None;
-            match self.tools.ws.current() {
+            match self.bin() {
+                _ if side && self.insp.tab == Tab::Files => self.files.move_by(-wheel),
                 Some(b) if side => self.insp.move_by(&b, -wheel),
                 _ => self.talk.scroll(wheel),
             }
@@ -1313,21 +1629,32 @@ impl App {
             }
         } else if self.areas.side.contains(at) {
             self.side_focus = true;
-            if let Some(b) = self.tools.ws.current() {
-                self.insp.click(&b, at.x, at.y);
+            let body = self.insp.body();
+            if self.insp.tab == Tab::Files && at.y >= body.y {
+                let ask = self.files.click(&self.tools.ws, (at.y - body.y) as usize);
+                self.files_ask(ask);
+            } else {
+                self.insp.click(self.bin().as_ref(), at.x, at.y);
             }
         } else if self.areas.chat.contains(at) {
             self.side_focus = false;
             let row = (at.y - self.areas.chat.y) as usize;
             let Some((item, line)) = self.talk.rows.get(row).copied().flatten() else { return };
-            if let Some(b) = self.tools.ws.current()
+            // Addresses in a tool's output belong to the binary it read.
+            let source = match &self.talk.items[item].block {
+                Block::Tool(t) if line > 0 => t.file.clone(),
+                _ => None,
+            };
+            let source = source.and_then(|p| self.tools.ws.ready().into_iter().find(|b| b.img.path == p));
+            if let Some(b) = source.or_else(|| self.bin())
                 && let Some(w) = self.shown.get(row).and_then(|l| word_at(l, (at.x - self.areas.chat.x) as usize))
                 && (w.starts_with("0x") || w.starts_with("sub_") || b.has_name(&w))
                 && let Some(a) = native::address_word(&b, &w)
             {
-                return self.goto(a);
+                return self.goto_in(&b.img.path.clone(), a);
             }
-            if line == 0 {
+            let has_diff = matches!(&self.talk.items[item].block, Block::Tool(t) if t.diff.is_some());
+            if line == 0 || has_diff {
                 self.talk.toggle(item);
             }
         } else {
@@ -1419,8 +1746,18 @@ impl App {
             }
         }
         if wide {
-            let b = self.tools.ws.current();
-            self.insp.draw(buf, side, t, b.as_ref(), self.side_focus);
+            let b = self.bin();
+            if self.insp.tab == Tab::Files {
+                buf.set_style(side, Style::new().bg(c(t.panel)));
+                self.insp.tabs(buf, side, t, self.side_focus);
+                let r = self.insp.body();
+                let viewing = b.as_ref().map(|b| b.img.path.as_path());
+                let lines =
+                    self.files.draw(&self.tools.ws, viewing, r.width as usize, r.height as usize, t, self.side_focus, secs);
+                Inspector::paint(buf, r, &lines);
+            } else {
+                self.insp.draw(buf, side, t, b.as_ref(), self.side_focus);
+            }
         }
         self.input_box(buf, input, &rows, cur, t);
         self.footer(buf, row(area.bottom() - 1), t);
@@ -1432,6 +1769,9 @@ impl App {
         if let Some(p) = &self.prompt {
             p.draw(buf, area, t);
         }
+        if let Some(p) = &self.confirm {
+            p.draw(buf, area, t);
+        }
     }
 
     fn header(&self, buf: &mut Buffer, r: Rect, t: &Theme) {
@@ -1440,19 +1780,28 @@ impl App {
         for (i, ch) in "RIVEN".chars().enumerate() {
             l.push(Span::styled(ch.to_string(), t.fg(t.ramp_at(i as f32 / 4.0)).add_modifier(Modifier::BOLD)));
         }
-        let right = match (&self.client, &self.provider) {
+        let mut right = match (&self.client, &self.provider) {
             (Some(m), Some(p)) => vec![Span::styled(clean(&m.model), t.t()), Span::styled(format!("  {p} "), t.f())],
             (None, Some(p)) => vec![Span::styled(format!("no model  {p} "), t.fg(t.warn))],
             _ => vec![Span::styled("no provider ", t.fg(t.warn))],
         };
+        if *self.shared.approval.read().unwrap() == config::Approval::Unrestricted {
+            let badge = t.fg(t.bg).bg(c(t.err)).add_modifier(Modifier::BOLD);
+            right.insert(0, Span::styled(" ⚠ UNRESTRICTED ", badge));
+            right.insert(1, Span::raw("  "));
+        }
         let rw: usize = right.iter().map(|s| width(&s.content)).sum();
-        if let Some(b) = self.tools.ws.current() {
+        if let Some(b) = self.bin() {
             let room = (r.width as usize).saturating_sub(rw + 12);
             let name = fit(&clean(&b.img.file_name()), room);
             let left = room.saturating_sub(width(&name) + 2);
             l.push(Span::styled("  ╱  ", t.fg(t.line)));
             l.push(Span::styled(name, t.bold()));
-            let rest = format!("  {} · {} functions", b.img.kind, b.an.functions.len());
+            let mut rest = format!("  {} · {} functions", b.img.kind, b.an.functions.len());
+            let n = self.tools.ws.progress().1;
+            if n > 1 {
+                rest.push_str(&format!(" · {n} files open"));
+            }
             if left > 12 {
                 l.push(Span::styled(fit(&rest, left), t.f()));
             }
@@ -1469,7 +1818,9 @@ impl App {
             t.fg(t.ramp_at(0.5 + 0.5 * (secs * 2.0).sin())),
         )];
         if let Some(p) = &self.opening {
-            l.extend(shimmer(&format!("analysing {}", p.file_name().unwrap_or_default().to_string_lossy()), t, secs));
+            let (done, all) = self.tools.ws.progress();
+            let s = if all > 1 { format!("analysing {done} of {all} binaries") } else { format!("analysing {p}") };
+            l.extend(shimmer(&s, t, secs));
         } else if let Some(k) = &self.work {
             let what = if !self.approvals.is_empty() { "waiting for your approval" } else { &k.what };
             l.extend(shimmer(what, t, secs));
@@ -1490,7 +1841,9 @@ impl App {
     fn input_box(&self, buf: &mut Buffer, r: Rect, rows: &[(usize, usize)], cur: (usize, usize), t: &Theme) {
         let on = !self.side_focus && self.picker.is_none() && self.prompt.is_none() && self.approvals.is_empty();
         for x in 0..r.width {
-            let col = if on { mix(t.line, t.ramp_at(x as f32 / r.width as f32), 0.75) } else { t.line };
+            let hot = *self.shared.approval.read().unwrap() == config::Approval::Unrestricted;
+            let lit = if hot { t.err } else { t.ramp_at(x as f32 / r.width as f32) };
+            let col = if on || hot { mix(t.line, lit, 0.75) } else { t.line };
             buf.set_string(r.x + x, r.y, "─", t.fg(col));
         }
         let h = r.height as usize - 2;
@@ -1499,7 +1852,7 @@ impl App {
         if self.input.text.is_empty() {
             let hint = if self.work.is_some() {
                 "Add something for the next step"
-            } else if self.tools.ws.current().is_some() {
+            } else if self.bin().is_some() {
                 "Ask about this binary, @function, or / for commands"
             } else {
                 "Drop a file here, or / for commands"
@@ -1535,7 +1888,8 @@ impl App {
         let col = match mode {
             A::Ask => t.ok,
             A::Readonly => t.addr,
-            A::Auto => t.err,
+            A::Edits => t.warn,
+            A::Unrestricted => t.err,
         };
         let mut l = vec![Span::styled(format!(" ● {} ", mode.name()), t.fg(col))];
         if self.context > 0 {
@@ -1570,10 +1924,12 @@ impl App {
             Some((s, _)) => (clean(s), t.fg(t.warn)),
             None if self.side_focus => (
                 match self.insp.tab {
+                    Tab::Files if self.files.viewer.is_some() => "↑↓ scroll · a mention · b back · esc close",
+                    Tab::Files => "enter open · / filter · a mention · del remove · esc back",
                     Tab::Functions | Tab::Strings => "enter open · x xrefs · n name · a ask · / filter · esc back",
                     Tab::Code => "enter follow · b back · x xrefs · n name · a ask · f follow agent · esc back",
                     Tab::Hex => "enter follow pointer · b back · x xrefs · a ask · esc back",
-                    _ => "1-6 views · ↑↓ move · esc back",
+                    _ => "1-7 views · ↑↓ move · esc back",
                 }
                 .into(),
                 t.f(),
@@ -1627,8 +1983,11 @@ impl App {
             }
             v.push(("/open <path>".into(), "browse a binary without a model".into()));
             v
-        } else if self.tools.ws.current().is_none() {
-            vec![("/open <path>".into(), "or drop a file here".into()), ("/sessions".into(), "pick up earlier work".into())]
+        } else if self.bin().is_none() {
+            vec![
+                ("/open <path>".into(), "a binary, or a folder of them".into()),
+                ("/sessions".into(), "pick up earlier work".into()),
+            ]
         } else {
             vec![
                 ("ask".into(), "“what does this do?”".into()),
@@ -1706,7 +2065,7 @@ impl App {
     }
 
     pub fn title(&self) -> String {
-        match self.tools.ws.current() {
+        match self.bin() {
             Some(b) => format!("riven · {}", clean(&b.img.file_name())),
             None => "riven".into(),
         }
@@ -1739,5 +2098,15 @@ fn ago(s: i64) -> String {
         60..3600 => format!("{} min ago", s / 60),
         3600..86400 => format!("{} h ago", s / 3600),
         _ => format!("{} d ago", s / 86400),
+    }
+}
+
+/// The diff of an edit from an earlier session, worked out from its arguments.
+fn past_diff(name: &str, args: &serde_json::Value) -> Option<String> {
+    let path = args["path"].as_str()?;
+    match name {
+        "edit_file" => Some(crate::tools::code::diff(path, args["old"].as_str()?, args["new"].as_str()?)),
+        "write_file" => Some(crate::tools::code::diff(path, "", args["content"].as_str()?)),
+        _ => None,
     }
 }

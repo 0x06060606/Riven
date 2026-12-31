@@ -14,8 +14,11 @@ use tokio_util::sync::CancellationToken;
 #[derive(Parser)]
 #[command(name = "riven", version, args_conflicts_with_subcommands = true)]
 struct Cli {
-    /// Binary to open
-    target: Option<PathBuf>,
+    /// Binaries or folders to open. A folder adds every binary in it
+    targets: Vec<PathBuf>,
+    /// Folder to write code to. Default: the first folder opened, or this one
+    #[arg(long, value_name = "DIR")]
+    project: Option<PathBuf>,
     /// Continue the most recent session
     #[arg(short, long = "continue")]
     cont: bool,
@@ -36,9 +39,22 @@ struct ModelArgs {
     /// Model id
     #[arg(short, long)]
     model: Option<String>,
-    /// Allow commands and file changes without asking
-    #[arg(long)]
-    yolo: bool,
+    /// DANGEROUS: run commands and change files without ever asking
+    #[arg(long, alias = "yolo")]
+    unrestricted: bool,
+    /// Write code in the project folder without asking
+    #[arg(long, conflicts_with = "unrestricted")]
+    allow_edits: bool,
+}
+
+impl ModelArgs {
+    fn approval(&self) -> Option<Approval> {
+        match (self.unrestricted, self.allow_edits) {
+            (true, _) => Some(Approval::Unrestricted),
+            (_, true) => Some(Approval::Edits),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -47,9 +63,12 @@ enum Command {
     Run {
         /// The question, or - to read it from standard input
         prompt: String,
-        /// Binary to open first
+        /// Binary or folder to open first; can be repeated
         #[arg(short, long)]
-        target: Option<PathBuf>,
+        target: Vec<PathBuf>,
+        /// Folder to write code to
+        #[arg(long, value_name = "DIR")]
+        project: Option<PathBuf>,
         #[command(flatten)]
         model: ModelArgs,
     },
@@ -158,16 +177,18 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 _ => None,
             };
+            let approval = cli.model.approval();
             let opts = riven::tui::Options {
-                target: cli.target,
+                targets: cli.targets,
+                project: cli.project,
                 provider: cli.model.provider,
                 model: cli.model.model,
-                yolo: cli.model.yolo,
+                approval,
                 resume,
             };
             riven::tui::run(cfg, opts).await
         }
-        Some(Command::Run { prompt, target, model }) => headless(cfg, prompt, target, model).await,
+        Some(Command::Run { prompt, target, project, model }) => headless(cfg, prompt, target, project, model).await,
         Some(Command::Analyze { target }) => {
             let b = riven::re::Binary::open(&target)?;
             print!("{}", native::overview(&b));
@@ -179,10 +200,8 @@ async fn run(cli: Cli) -> Result<()> {
             let servers = if wants_mcp { cfg.mcp.clone() } else { Default::default() };
             let mcp = Hub::start(&servers, Places { cwd: cwd.clone(), target: target.clone().map(|t| cwd.join(t)) });
             mcp.settle(std::time::Duration::from_secs(90)).await;
-            let tools = Tools { ws: Arc::new(Workspace::default()), mcp, cwd };
-            if let Some(t) = target {
-                tools.ws.open(&t)?;
-            }
+            let tools = Tools { ws: Arc::new(Workspace::new(cwd)), mcp };
+            open_all(&tools.ws, target.as_slice())?;
             let out = tools.run(&name, riven::tools::parse_args(&args)?, &CancellationToken::new()).await;
             tools.mcp.stop().await;
             println!("{}", out.text);
@@ -205,7 +224,22 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-async fn headless(cfg: Config, prompt: String, target: Option<PathBuf>, m: ModelArgs) -> Result<()> {
+/// Open files and folders, and wait until they are analysed.
+fn open_all(ws: &Workspace, targets: &[PathBuf]) -> Result<()> {
+    let start = std::env::current_dir()?;
+    for t in targets {
+        let t = start.join(t);
+        if t.is_dir() {
+            ws.add_folder(&t)?;
+        } else {
+            ws.open(&t)?;
+        }
+    }
+    ws.analyse(|| {});
+    Ok(())
+}
+
+async fn headless(cfg: Config, prompt: String, targets: Vec<PathBuf>, project: Option<PathBuf>, m: ModelArgs) -> Result<()> {
     let prompt = if prompt == "-" {
         let mut s = String::new();
         std::io::stdin().read_to_string(&mut s)?;
@@ -220,16 +254,19 @@ async fn headless(cfg: Config, prompt: String, target: Option<PathBuf>, m: Model
     let client = Arc::new(Client::new(&id, p, model)?);
     let window = riven::window(&client).await;
     let cwd = std::env::current_dir()?;
-    let target = target.map(|t| cwd.join(t));
-    let mcp = Hub::start(&cfg.mcp, Places { cwd: cwd.clone(), target: target.clone() });
-    let tools = Arc::new(Tools { ws: Arc::new(Workspace::default()), mcp: mcp.clone(), cwd });
-    if let Some(t) = &target {
-        tools.ws.open(t)?;
+    let mcp = Hub::start(&cfg.mcp, Places { cwd: cwd.clone(), target: targets.first().map(|t| cwd.join(t)) });
+    let tools = Arc::new(Tools { ws: Arc::new(Workspace::new(cwd)), mcp: mcp.clone() });
+    if let Some(p) = project {
+        tools.ws.set_project(&p)?;
     }
+    open_all(&tools.ws, &targets)?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (mut agent, shared) = Agent::new(&cfg, tools, tx);
-    if m.yolo {
-        *shared.approval.write().unwrap() = Approval::Auto;
+    if let Some(a) = m.approval() {
+        *shared.approval.write().unwrap() = a;
+    }
+    if *shared.approval.read().unwrap() == Approval::Unrestricted {
+        eprintln!("WARNING: {}\n", riven::config::UNRESTRICTED_WARNING);
     }
     agent.set_client(client, window);
     let cancel = CancellationToken::new();
@@ -251,7 +288,9 @@ async fn headless(cfg: Config, prompt: String, target: Option<PathBuf>, m: Model
             Event::ToolStart { name, args, .. } => eprintln!("→ {name} {args}"),
             Event::ToolEnd { out, took, .. } if !out.ok => eprintln!("  failed in {took:.0?}: {}", out.text),
             Event::Approve { name, what, reply, .. } => {
-                eprintln!("  refused {name} ({what}): pass --yolo to allow it");
+                let what = what.lines().next().unwrap_or_default();
+                let hint = if name.ends_with("_file") { "--allow-edits" } else { "--unrestricted" };
+                eprintln!("  refused {name} ({what}): pass {hint} to allow it");
                 let _ = reply.send(Decision::No);
             }
             Event::Notice(n) => eprintln!("· {n}"),

@@ -14,6 +14,11 @@ pub struct Meta {
     pub cwd: String,
     #[serde(default)]
     pub target: Option<PathBuf>,
+    /// Folders and single files that made up the workspace.
+    #[serde(default)]
+    pub open: Vec<PathBuf>,
+    #[serde(default)]
+    pub project: Option<PathBuf>,
     #[serde(default)]
     pub model: String,
     #[serde(default)]

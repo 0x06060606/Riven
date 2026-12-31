@@ -95,6 +95,11 @@ impl Strip {
         Strip { heat, seen: vec![None; BUCKETS], len: d.len() }
     }
 
+    /// Whether this picture is of that file's present content.
+    pub fn fits(&self, b: &Binary) -> bool {
+        self.len == b.img.data.len()
+    }
+
     pub fn touch(&mut self, b: &Binary, ranges: &[(u64, u64)]) {
         let now = Instant::now();
         for (lo, hi) in ranges {

@@ -23,6 +23,8 @@ pub enum Act {
     Theme(&'static str),
     Session(String),
     Goto(u64),
+    /// A place in another binary of the workspace.
+    GotoIn(std::path::PathBuf, u64),
 }
 
 pub struct Item {
@@ -273,11 +275,18 @@ pub struct Approval {
 
 impl Approval {
     pub fn new(name: String, what: String, scope: String, reply: oneshot::Sender<Decision>) -> Approval {
-        Approval { name, what, scope, reply: Some(reply), scroll: 0, seen: false }
+        // Project edits can be undone, so they need no reading to the end.
+        let seen = scope == crate::tools::EDITS;
+        Approval { name, what, scope, reply: Some(reply), scroll: 0, seen }
     }
 
     fn body(&self, w: usize, t: &Theme) -> Vec<Vec<Span<'static>>> {
-        clean(&self.what).lines().flat_map(|l| chop(super::highlight::code("sh", l, t), w)).collect()
+        clean(&self.what)
+            .lines()
+            .flat_map(|l| {
+                chop(super::highlight::code(if crate::tools::code::is_edit(&self.name) { "diff" } else { "sh" }, l, t), w)
+            })
+            .collect()
     }
 
     pub fn height(&self, w: u16, max: u16, t: &Theme) -> u16 {
@@ -310,6 +319,7 @@ impl Approval {
         let verb = match self.name.as_str() {
             "run_command" => "Run this command?".into(),
             "write_file" => "Write this file?".into(),
+            "edit_file" => "Make this change?".into(),
             "patch_bytes" => "Write a patched copy?".into(),
             _ => format!("Let {} run {name}?", engine.as_deref().unwrap_or("the engine")),
         };
@@ -328,12 +338,51 @@ impl Approval {
             buf.set_stringn(a.x + 3, y, format!("↓ {more} more lines to read first    n deny"), w, t.fg(t.warn));
             return;
         }
-        let always = if self.name == "run_command" { "always this exact command" } else { "always for this" };
+        let always = match self.name.as_str() {
+            _ if self.scope == crate::tools::EDITS => "allow all edits in this project",
+            "run_command" => "always this exact command",
+            _ => "always for this",
+        };
         let mut l = vec![];
         for (k, v) in [("y", "allow once"), ("a", always), ("n", "deny")] {
             l.push(Span::styled(format!(" {k} "), t.fg(t.bg).bg(c(t.warn))));
             l.push(Span::styled(format!(" {v}   "), t.d()));
         }
         buf.set_line(a.x + 3, y, &Line::from(l), w as u16);
+    }
+}
+
+/// A warning that has to be accepted before something dangerous is turned on.
+pub struct Confirm {
+    pub title: String,
+    pub text: String,
+}
+
+impl Confirm {
+    pub fn draw(&self, buf: &mut Buffer, screen: Rect, t: &Theme) {
+        let w = 76.min(screen.width);
+        let body = wrap(&[(self.text.clone(), t.t())], w as usize - 6, &[], &[]);
+        let h = (6 + body.len() as u16).min(screen.height);
+        let a = Rect { x: screen.x + (screen.width - w) / 2, y: screen.y + (screen.height - h) / 3, width: w, height: h };
+        panel(buf, screen, a, "", t);
+        for y in a.y..a.bottom() {
+            buf.set_string(a.x, y, "▌", t.fg(t.err));
+        }
+        for x in a.x..a.right() {
+            buf.set_string(x, a.y, "▔", t.fg(t.err));
+        }
+        let head = t.fg(t.err).add_modifier(ratatui::style::Modifier::BOLD);
+        buf.set_stringn(a.x + 3, a.y + 1, format!("⚠  {}", self.title), w as usize - 4, head);
+        for (i, l) in body.iter().enumerate().take(h as usize - 5) {
+            buf.set_line(a.x + 3, a.y + 3 + i as u16, l, w - 5);
+        }
+        let key = |k: &str, col| Span::styled(format!(" {k} "), t.fg(t.bg).bg(c(col)));
+        let l = Line::from(vec![
+            key("y", t.err),
+            Span::styled(" turn it on   ", t.d()),
+            key("esc", t.ok),
+            Span::styled(" keep asking me", t.d()),
+        ]);
+        buf.set_line(a.x + 3, a.bottom() - 2, &l, w - 5);
     }
 }

@@ -6,12 +6,12 @@ use crate::re::analysis::XKind;
 use crate::re::image::{Arch, Format};
 use crate::re::notes::Finding;
 use crate::re::{Binary, parse_num};
+use crate::workspace::State;
 use anyhow::{Context, Result, anyhow, bail};
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
-use std::path::Path;
 
 const TARGET: &str = "Address (0x…), function or import name, `name+0x10`, or `off:0x…` for a file offset";
 
@@ -20,6 +20,9 @@ pub fn has(name: &str) -> bool {
 }
 
 pub const NAMES: &[&str] = &[
+    "workspace",
+    "search_workspace",
+    "mark_rewritten",
     "open_target",
     "overview",
     "functions",
@@ -44,10 +47,24 @@ pub fn defs() -> Vec<ToolDef> {
         v
     };
     let t = json!({"type": "string", "description": TARGET});
-    vec![
+    let mut v = vec![
+        def(
+            "workspace",
+            "List the binaries in the workspace with their kind, size, function count, rewrite progress and which of the others they import from. Use this first when several files are open.",
+            json!({"filter": {"type": "string", "description": "Case-insensitive regex on the path"}}),
+            &[],
+        ),
+        def(
+            "search_workspace",
+            "Search every analysed binary at once for strings, function names, imports or exports. Use it to find which file something lives in.",
+            json!({"pattern": {"type": "string", "description": "Case-insensitive regex"},
+                "in": {"type": "string", "enum": ["all", "strings", "functions", "imports", "exports"]},
+                "limit": {"type": "integer", "description": "Hits per file, default 15"}}),
+            &["pattern"],
+        ),
         def(
             "open_target",
-            "Open a binary and make it the current target. Analyses it and returns an overview.",
+            "Make a binary the current target and return its overview. Takes a name from the workspace or a path to any file; a folder adds every binary in it to the workspace.",
             json!({"path": {"type": "string"}}),
             &["path"],
         ),
@@ -59,8 +76,9 @@ pub fn defs() -> Vec<ToolDef> {
         ),
         def(
             "functions",
-            "List functions with size, caller count and name.",
+            "List functions with size, caller count and name. A ✓ marks those already rewritten.",
             page(json!({
+                "rewritten": {"type": "boolean", "description": "Only functions that are (true) or are not yet (false) marked as rewritten"},
                 "filter": {"type": "string", "description": "Case-insensitive regex on the name"},
                 "sort": {"type": "string", "enum": ["address", "size", "callers"]}
             })),
@@ -148,6 +166,13 @@ pub fn defs() -> Vec<ToolDef> {
             &["title", "confidence"],
         ),
         def(
+            "mark_rewritten",
+            "Record that a function has been rewritten in project code, so progress on a larger rewrite is tracked across sessions.",
+            json!({"target": t, "path": {"type": "string", "description": "Source file, optionally with :line"},
+                "status": {"type": "string", "enum": ["partial", "written", "verified"], "description": "verified only after comparing behaviour with the original"}}),
+            &["target", "path", "status"],
+        ),
+        def(
             "patch_bytes",
             "Write a patched copy of the target. The original is never changed. Needs approval.",
             json!({"output": {"type": "string", "description": "Path of the new file"},
@@ -155,33 +180,188 @@ pub fn defs() -> Vec<ToolDef> {
                     "target": {"type": "string"}, "bytes": {"type": "string", "description": "Hex"}}, "required": ["target", "bytes"]}}}),
             &["output", "patches"],
         ),
-    ]
+    ];
+    for d in v.iter_mut().filter(|d| !matches!(d.name.as_str(), "workspace" | "search_workspace" | "open_target")) {
+        d.parameters["properties"]["file"] =
+            json!({"type": "string", "description": "Binary in the workspace, by name or path. Default: the current target"});
+    }
+    v
 }
 
-pub fn run(ws: &Workspace, cwd: &Path, name: &str, args: &Value) -> Result<Output> {
+pub fn run(ws: &Workspace, name: &str, args: &Value) -> Result<Output> {
     let a = Args(args);
-    if name == "open_target" {
-        let b = ws.open(&cwd.join(a.str("path")?.trim_matches('"')))?;
-        return Ok(Output { opened: true, ..Output::text(overview(&b)) });
-    }
-    let b = &*ws.need()?;
     match name {
+        "open_target" => return open_target(ws, &a.str("path")?),
+        "workspace" => return Ok(Output::text(list(ws, regex(&a)?))),
+        "search_workspace" => return search_workspace(ws, a),
+        // Inline input needs no binary.
+        "decode" if a.opt("hex").is_some() || a.opt("text").is_some() => return decode(None, a),
+        _ => {}
+    }
+    let b = ws.pick(a.opt("file").as_deref())?;
+    let file = b.img.path.clone();
+    let b = &*b;
+    let out = match name {
         "overview" => Ok(Output::text(overview(b))),
         "functions" => functions(b, a),
-        "function" => function(b, a),
+        "function" => function(ws, b, a),
         "disassemble" => disassemble(b, a),
-        "xrefs" => xrefs(b, a),
+        "xrefs" => xrefs(ws, b, a),
         "call_graph" => call_graph(b, a),
         "strings" => strings(b, a),
         "imports" => imports(b, a),
         "read_bytes" => read_bytes(b, a),
         "search_bytes" => search_bytes(b, a),
-        "decode" => decode(b, a),
+        "decode" => decode(Some(b), a),
         "annotate" => annotate(b, a),
         "record_finding" => record_finding(b, a),
-        "patch_bytes" => patch_bytes(b, a, cwd),
+        "mark_rewritten" => mark_rewritten(ws, b, a),
+        "patch_bytes" => patch_bytes(ws, b, a),
         _ => bail!("there is no tool named `{name}`"),
+    }?;
+    Ok(Output { file: Some(file), ..out })
+}
+
+fn open_target(ws: &Workspace, path: &str) -> Result<Output> {
+    let known = ws.pick(Some(path)).ok();
+    let p = known.map_or_else(|| ws.resolve(path), |b| b.img.path.clone());
+    if p.is_dir() {
+        let n = ws.add_folder(&p)?;
+        ws.analyse(|| {});
+        return Ok(Output { opened: true, ..Output::text(format!("{n} binaries found\n{}", list(ws, None))) });
     }
+    let b = ws.open(&p)?;
+    Ok(Output { opened: true, file: Some(b.img.path.clone()), ..Output::text(overview(&b)) })
+}
+
+/// (functions rewritten, functions, bytes rewritten, bytes).
+pub fn progress(b: &Binary) -> (usize, usize, u64, u64) {
+    let n = b.notes.read().unwrap();
+    let own = b.an.functions.iter().filter(|f| !b.an.thunks.contains_key(&f.addr));
+    own.fold((0, 0, 0, 0), |(d, t, db, tb), f| {
+        let (done, size) = (n.ports.contains_key(&f.addr), f.end - f.addr);
+        (d + usize::from(done), t + 1, db + if done { size } else { 0 }, tb + size)
+    })
+}
+
+/// The workspace as text.
+pub fn list(ws: &Workspace, filter: Option<regex::Regex>) -> String {
+    let all = ws.entries();
+    let cur = ws.current().map(|b| b.img.path.clone());
+    let mut o = format!("project folder (code goes here): {}\n", ws.project().display());
+    for f in ws.folders() {
+        let _ = writeln!(o, "folder: {}", f.display());
+    }
+    let hits: Vec<_> = all.iter().filter(|e| filter.as_ref().is_none_or(|r| r.is_match(&e.label))).collect();
+    for e in hits.iter().take(150) {
+        let mark = if cur.as_ref() == Some(&e.path) { "*" } else { " " };
+        let _ = write!(o, "{mark} {}  {}  {} bytes", e.label, e.kind, e.size);
+        match &e.state {
+            State::Ready(b) => {
+                let _ = write!(o, "  {} functions", b.an.functions.len());
+                let (d, t, db, tb) = progress(b);
+                if d > 0 {
+                    let _ = write!(o, "  rewritten {d}/{t} ({}% of code)", db * 100 / tb.max(1));
+                }
+                let file = |l: &str| l.trim_end_matches(" (delay)").rsplit(['/', '\\']).next().unwrap_or(l).to_lowercase();
+                let libs: Vec<String> = b.img.libs.iter().map(|l| file(l)).collect();
+                let uses: Vec<String> = all.iter().map(|x| file(&x.label)).filter(|n| libs.contains(n)).collect();
+                if !uses.is_empty() {
+                    let _ = write!(o, "  uses {}", join(&uses, 12));
+                }
+            }
+            State::Pending => o.push_str("  still being analysed"),
+            State::OnDemand => o.push_str("  not analysed yet; name it in a call to load it"),
+            State::Failed(e) => {
+                let _ = write!(o, "  failed: {e}");
+            }
+        }
+        o.push('\n');
+    }
+    if hits.len() > 150 {
+        let _ = writeln!(o, "… {} more; use a filter", hits.len() - 150);
+    }
+    let _ = write!(o, "[{} binaries; * is the current target]", all.len());
+    o
+}
+
+fn search_workspace(ws: &Workspace, a: Args) -> Result<Output> {
+    use rayon::prelude::*;
+    let re = RegexBuilder::new(&a.str("pattern")?).case_insensitive(true).build().map_err(|e| anyhow!("bad pattern: {e}"))?;
+    let kind = a.opt("in").unwrap_or_else(|| "all".into());
+    let want = |k: &str| kind == "all" || kind == k;
+    let lim = a.num("limit", 15).clamp(1, 200);
+    let ready = ws.ready();
+    let parts: Vec<(usize, String)> = ready
+        .par_iter()
+        .filter_map(|b| {
+            let mut hits = vec![];
+            if want("exports") {
+                hits.extend(
+                    b.img.exports.iter().filter(|e| re.is_match(&e.0)).map(|e| format!("  export    {:#x}  {}", e.1, e.0)),
+                );
+            }
+            if want("imports") {
+                hits.extend(
+                    b.img
+                        .imports
+                        .iter()
+                        .filter(|i| re.is_match(&i.name))
+                        .map(|i| format!("  import    {:#x}  {} from {}", i.slot, i.name, i.lib)),
+                );
+            }
+            if want("functions") {
+                let named = b.an.functions.iter().filter_map(|f| Some((f.addr, b.name(f.addr)?)));
+                hits.extend(named.filter(|f| re.is_match(&f.1)).map(|f| format!("  function  {:#x}  {}", f.0, f.1)));
+            }
+            if want("strings") {
+                hits.extend(b.an.strings.iter().filter(|s| re.is_match(&b.text(**s))).map(|s| {
+                    let by = b.xrefs_to(s.va, s.va + s.len as u64).iter().find_map(|x| b.function_at(x.from));
+                    let by = by.map(|f| format!("  <- {}", b.place(f.addr))).unwrap_or_default();
+                    format!("  string    {:#x}  {}{by}", s.va, b.quoted(*s, 120))
+                }));
+            }
+            if hits.is_empty() {
+                return None;
+            }
+            let n = hits.len();
+            hits.truncate(lim);
+            let more = if n > lim { format!("\n  … {} more", n - lim) } else { String::new() };
+            Some((n, format!("{} ({n})\n{}{more}\n", b.img.file_name(), hits.join("\n"))))
+        })
+        .collect();
+    let total: usize = parts.iter().map(|p| p.0).sum();
+    let mut o: String = parts.iter().map(|p| p.1.as_str()).collect();
+    let _ = write!(o, "[{total} hits in {} of {} analysed binaries]", parts.len(), ready.len());
+    let (done, all) = (ready.len(), ws.entries().len());
+    if done < all {
+        let _ = write!(o, "\n{} binaries are not analysed yet and were not searched", all - done);
+    }
+    Ok(Output::text(o))
+}
+
+fn mark_rewritten(ws: &Workspace, b: &Binary, a: Args) -> Result<Output> {
+    let va = b.resolve(&a.str("target")?)?;
+    let f = b.function_at(va).ok_or_else(|| anyhow!("{va:#x} is not inside a known function"))?;
+    let path = a.str("path")?;
+    let file = path.rsplit_once(':').filter(|x| x.1.parse::<u32>().is_ok()).map_or(path.as_str(), |x| x.0);
+    if !ws.resolve(file).is_file() {
+        bail!("{file} does not exist in the project");
+    }
+    let status =
+        a.opt("status").filter(|s| ["partial", "written", "verified"].contains(&s.as_str())).unwrap_or_else(|| "written".into());
+    {
+        let mut n = b.notes.write().unwrap();
+        n.ports.insert(f.addr, crate::re::notes::Port { path: path.clone(), status: status.clone() });
+        n.save()?;
+    }
+    let (d, t, db, tb) = progress(b);
+    Ok(Output::text(format!(
+        "{} is {status} in {path}; {d} of {t} functions, {}% of code",
+        b.place(f.addr),
+        db * 100 / tb.max(1)
+    ))
+    .at(f.addr, f.end))
 }
 
 fn regex(a: &Args) -> Result<Option<regex::Regex>> {
@@ -272,10 +452,14 @@ pub fn overview(b: &Binary) -> String {
     if !i.libs.is_empty() {
         let _ = writeln!(o, "\nlibraries: {}", i.libs.iter().take(40).cloned().collect::<Vec<_>>().join(", "));
     }
+    let (d, t, db, tb) = progress(b); // before taking the lock it also needs
     let n = b.notes.read().unwrap();
     if !n.names.is_empty() {
         let l: Vec<String> = n.names.iter().take(60).map(|(a, n)| format!("{n} ({a:#x})")).collect();
         let _ = writeln!(o, "\nnames given earlier ({}): {}", n.names.len(), l.join(", "));
+    }
+    if !n.ports.is_empty() {
+        let _ = writeln!(o, "\nrewritten so far: {d} of {t} functions, {}% of code", db * 100 / tb.max(1));
     }
     if !n.findings.is_empty() {
         let _ = writeln!(o, "\nfindings so far:");
@@ -308,10 +492,13 @@ fn functions(b: &Binary, a: Args) -> Result<Output> {
     need_code(b)?;
     let re = regex(&a)?;
     let (off, lim) = (a.num("offset", 0), a.num("limit", 60).clamp(1, 500));
+    let ported: HashSet<u64> = b.notes.read().unwrap().ports.keys().copied().collect();
+    let only = a.0["rewritten"].as_bool();
     let mut v: Vec<(u64, u64, usize, String)> = b
         .an
         .functions
         .iter()
+        .filter(|f| only.is_none_or(|w| ported.contains(&f.addr) == w && (w || !b.an.thunks.contains_key(&f.addr))))
         .filter_map(|f| {
             let n = b.label(f.addr)?;
             re.as_ref().is_none_or(|r| r.is_match(&n)).then(|| (f.addr, f.end - f.addr, b.xrefs_to(f.addr, f.addr + 1).len(), n))
@@ -325,7 +512,7 @@ fn functions(b: &Binary, a: Args) -> Result<Output> {
     let mut o = String::from("address            size  refs  name\n");
     let page: Vec<_> = v.iter().skip(off).take(lim).collect();
     for (addr, size, refs, n) in &page {
-        let _ = writeln!(o, "{addr:<#14x} {size:>8} {refs:>5}  {n}");
+        let _ = writeln!(o, "{addr:<#14x} {size:>8} {refs:>5}  {}{n}", if ported.contains(addr) { "✓ " } else { "" });
     }
     o.push_str(&rows(page.len(), off, v.len()));
     Ok(Output::text(o))
@@ -343,7 +530,7 @@ fn insn_line(o: &mut String, i: &crate::re::disasm::Insn) {
     };
 }
 
-fn function(b: &Binary, a: Args) -> Result<Output> {
+fn function(ws: &Workspace, b: &Binary, a: Args) -> Result<Output> {
     need_code(b)?;
     let want = a.str("target")?;
     let va = b.resolve(&want)?;
@@ -388,6 +575,24 @@ fn function(b: &Binary, a: Args) -> Result<Output> {
     if !ptrs.is_empty() {
         let _ = writeln!(o, "address taken at ({}): {}", ptrs.len(), join(&ptrs, 10));
     }
+    // Links to the other binaries of the workspace.
+    let there: Vec<String> = b
+        .callees(f)
+        .into_iter()
+        .filter_map(|c| Workspace::import_at(b, c))
+        .filter_map(|i| ws.implementation(b, i).map(|(o, va)| format!("{} = {}:{va:#x}", i.name, o.img.file_name())))
+        .collect();
+    if !there.is_empty() {
+        let _ = writeln!(o, "implemented in this workspace: {}", join(&there, 30));
+    }
+    let used: Vec<String> =
+        ws.importers(b, f.addr).iter().map(|(o, r)| format!("{} ({} refs)", o.img.file_name(), r.len())).collect();
+    if !used.is_empty() {
+        let _ = writeln!(o, "imported by: {}", join(&used, 20));
+    }
+    if let Some(p) = b.notes.read().unwrap().ports.get(&f.addr) {
+        let _ = writeln!(o, "rewritten in {} ({})", p.path, p.status);
+    }
     let strs = b.strings_of(f);
     if !strs.is_empty() {
         let _ = writeln!(o, "strings ({}):", strs.len());
@@ -425,7 +630,7 @@ fn disassemble(b: &Binary, a: Args) -> Result<Output> {
     Ok(Output::text(o).at(va, end))
 }
 
-fn xrefs(b: &Binary, a: Args) -> Result<Output> {
+fn xrefs(ws: &Workspace, b: &Binary, a: Args) -> Result<Output> {
     let va = b.resolve(&a.str("target")?)?;
     let v = b.refs(va);
     let (off, lim) = (a.num("offset", 0), a.num("limit", 60).clamp(1, 500));
@@ -437,7 +642,17 @@ fn xrefs(b: &Binary, a: Args) -> Result<Output> {
         let _ = writeln!(o, "{:#x}  {:<5} {:<32} {}", x.from, x.kind.name(), b.place(x.from), text.unwrap_or_default());
     }
     o.push_str(&rows(page.len(), off, v.len()));
-    if v.is_empty() {
+    let far = if off == 0 { ws.importers(b, va) } else { vec![] };
+    for (other, refs) in &far {
+        let _ = write!(o, "\nin {} ({}):", other.img.file_name(), refs.len());
+        for x in refs.iter().take(12) {
+            let _ = write!(o, "\n  {:#x}  {:<5} {}", x.from, x.kind.name(), other.place(x.from));
+        }
+    }
+    if let Some((other, at)) = Workspace::import_at(b, va).and_then(|i| ws.implementation(b, i)) {
+        let _ = write!(o, "\nimplemented in {} at {at:#x}", other.img.file_name());
+    }
+    if v.is_empty() && far.is_empty() {
         o.push_str("\nNone found. Computed addresses are not tracked, so this is not proof that it is unused.");
     }
     Ok(Output { focus: Some(va), touched: page.iter().map(|x| (x.from, x.from + 4)).collect(), ..Output::text(o) })
@@ -759,13 +974,14 @@ pub fn transform(mut d: Vec<u8>, steps: &[Value]) -> Result<(Vec<u8>, String)> {
     Ok((d, notes))
 }
 
-fn decode(b: &Binary, a: Args) -> Result<Output> {
+fn decode(b: Option<&Binary>, a: Args) -> Result<Output> {
     let mut out = Output::text("");
     let input = if let Some(h) = a.opt("hex") {
         hex_bytes(&h)?
     } else if let Some(t) = a.opt("text") {
         t.into_bytes()
     } else {
+        let b = b.ok_or_else(|| anyhow!("no target is open"))?;
         let va = b.resolve(&a.str("target").context("give `target`, `hex` or `text`")?)?;
         let n = match a.num("length", 0) {
             0 => b.string_at(va).map_or(64, |s| (s.va + s.len as u64 - va) as usize),
@@ -838,11 +1054,11 @@ fn record_finding(b: &Binary, a: Args) -> Result<Output> {
     Ok(Output { focus: addr, ..Output::text(format!("saved as finding {} for this file", n.findings.len())) })
 }
 
-fn patch_bytes(b: &Binary, a: Args, cwd: &Path) -> Result<Output> {
+fn patch_bytes(ws: &Workspace, b: &Binary, a: Args) -> Result<Output> {
     if b.img.facts.iter().any(|f| f.0 == "universal" || f.0 == "layout") {
         bail!("patching universal binaries and object files is not supported");
     }
-    let out = cwd.join(a.str("output")?);
+    let out = ws.resolve(&a.str("output")?);
     let mut d = b.img.data.clone();
     let mut log = String::new();
     let mut o = Output::text("");

@@ -84,6 +84,8 @@ pub struct Symbol {
 pub struct Import {
     pub lib: String,
     pub name: String,
+    /// The name before demangling, which is what links modules together.
+    pub raw: String,
     /// Address of the IAT or GOT slot the loader fills in; 0 when unknown.
     pub slot: u64,
 }
@@ -103,6 +105,8 @@ pub struct Image {
     pub symbols: Vec<Symbol>,
     pub imports: Vec<Import>,
     pub exports: Vec<(String, u64)>,
+    /// Names of `exports` before demangling, in the same order.
+    pub export_raw: Vec<String>,
     pub libs: Vec<String>,
     /// Function extents from unwind tables: (start, end). `end` 0 = unknown.
     pub unwind: Vec<(u64, u64)>,
@@ -220,6 +224,7 @@ impl Image {
             symbols: vec![],
             imports: vec![],
             exports: vec![],
+            export_raw: vec![],
             libs: vec![],
             unwind: vec![],
             stubs: vec![],
@@ -344,8 +349,12 @@ impl Image {
             }
         }
         self.symbols.par_iter_mut().for_each(|s| s.name = demangle(&s.name));
+        self.export_raw = self.exports.iter().map(|e| e.0.clone()).collect();
         self.exports.par_iter_mut().for_each(|e| e.0 = demangle(&e.0));
-        self.imports.par_iter_mut().for_each(|i| i.name = demangle(&i.name));
+        self.imports.par_iter_mut().for_each(|i| {
+            let name = demangle(&i.name);
+            i.raw = std::mem::replace(&mut i.name, name);
+        });
         self.stubs.par_iter_mut().for_each(|s| s.1 = demangle(&s.1));
         out
     }
@@ -439,7 +448,7 @@ impl Image {
                         _ => break,
                     }
                 };
-                imports.push(Import { lib: lib.clone(), name, slot: base.wrapping_add(iat + i * ptr) });
+                imports.push(Import { lib: lib.clone(), name, raw: String::new(), slot: base.wrapping_add(iat + i * ptr) });
             }
         };
         if let Some((rva, _)) = dir(1) {
@@ -614,7 +623,7 @@ impl Image {
                 let Some(name) = i.name().into_name() else { continue };
                 let name = String::from_utf8_lossy(name).into_owned();
                 let lib = String::from_utf8_lossy(i.library()).into_owned();
-                self.imports.push(Import { lib, name, slot: 0 });
+                self.imports.push(Import { lib, name, raw: String::new(), slot: 0 });
             }
         }
         let mut slots: HashMap<String, u64> = HashMap::new();
@@ -713,7 +722,7 @@ impl Image {
                 None if s.is_undefined() && !name.is_empty() => {
                     let v = next;
                     next += 16;
-                    self.imports.push(Import { lib: "extern".into(), name: name.clone(), slot: v });
+                    self.imports.push(Import { lib: "extern".into(), name: name.clone(), raw: String::new(), slot: v });
                     v
                 }
                 None => continue,
@@ -861,7 +870,7 @@ impl Image {
                     } else {
                         let ord = rd.u16(n + 6).unwrap_or(0) as usize >> 8;
                         let lib = ord.checked_sub(1).and_then(|i| self.libs.get(i)).cloned().unwrap_or_default();
-                        self.imports.push(Import { lib, name, slot: at });
+                        self.imports.push(Import { lib, name, raw: String::new(), slot: at });
                     }
                 }
             }

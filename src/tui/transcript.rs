@@ -16,6 +16,10 @@ pub struct Tool {
     pub out: Option<(String, bool)>,
     pub took: Duration,
     pub started: Instant,
+    /// The binary the addresses in the output belong to.
+    pub file: Option<std::path::PathBuf>,
+    /// For file edits: summary line, then a unified diff.
+    pub diff: Option<String>,
 }
 
 pub enum Block {
@@ -90,6 +94,15 @@ impl Transcript {
         self.end_thought();
         if let Some(Item { block: Block::Text { live, .. }, cache, .. }) = self.items.last_mut() {
             *live = false;
+            *cache = None;
+        }
+    }
+
+    /// Attach what a finished call produced besides its text.
+    pub fn enrich(&mut self, id: &str, file: Option<std::path::PathBuf>, diff: Option<String>) {
+        let it = self.items.iter_mut().rev().find(|i| matches!(&i.block, Block::Tool(t) if t.id == id));
+        if let Some(Item { block: Block::Tool(t), cache, .. }) = it {
+            (t.file, t.diff) = (file, diff.or(t.diff.take()));
             *cache = None;
         }
     }
@@ -286,7 +299,11 @@ pub fn gist(name: &str, args: &Value) -> String {
     ];
     let main = keys.iter().find_map(|k| one(&a[*k]).filter(|s| !s.is_empty()));
     let main = main.or_else(|| a.as_object().and_then(|o| o.values().find_map(one))).unwrap_or_default();
-    clean(main.lines().next().unwrap_or("")).trim().into()
+    let main = clean(main.lines().next().unwrap_or("")).trim().to_string();
+    match a["file"].as_str().filter(|f| !f.is_empty() && *f != main) {
+        Some(f) => format!("{main} in {}", clean(f.rsplit(['/', '\\']).next().unwrap_or(f))),
+        None => main,
+    }
 }
 
 /// A few words on how it went.
@@ -302,14 +319,18 @@ fn outcome(name: &str, out: &str, ok: bool) -> String {
             format!("{} · {}", p.next().unwrap_or(""), p.next().unwrap_or(""))
         }
         "functions" | "strings" | "xrefs" | "search_bytes" => {
-            let total = last.trim_matches(['[', ']']);
+            // The row count; links to other files can follow it.
+            let count = out.lines().rev().find(|l| l.starts_with('[') && l.ends_with(']')).unwrap_or(last);
+            let total = count.trim_matches(['[', ']']);
             let total = total.split(" of ").nth(1).map_or(total, |s| s.split(';').next().unwrap_or(s));
             total.trim_end_matches(" total").to_string() + if name == "search_bytes" { "" } else { " found" }
         }
         "open_target" | "overview" => out.lines().find_map(|l| l.strip_prefix("kind: ")).unwrap_or("").into(),
         "run_command" => last.trim_matches(['[', ']']).into(),
         "annotate" => first.split_once(": ").map_or(first, |x| x.1).into(),
-        "record_finding" | "write_file" => first.into(),
+        "record_finding" => first.into(),
+        "write_file" | "edit_file" => first.rsplit("  ").next().unwrap_or(first).into(),
+        "mark_rewritten" => first.split_once(" is ").map_or(first, |x| x.1).into(),
         _ => match out.lines().count() {
             0 => "empty".into(),
             1 => first.into(),
@@ -324,6 +345,8 @@ fn tool(x: &Tool, open: bool, w: usize, t: &Theme, secs: f32) -> Vec<Line<'stati
         "run_command" => "❯",
         "annotate" => "¶",
         "record_finding" => "★",
+        "write_file" | "edit_file" => "✚",
+        "mark_rewritten" => "✓",
         _ if engine.is_some() => "◈",
         _ => "◆",
     };
@@ -358,6 +381,10 @@ fn tool(x: &Tool, open: bool, w: usize, t: &Theme, secs: f32) -> Vec<Line<'stati
     l.push(Span::raw(" ".repeat(w.saturating_sub(used + tail.len() + 1))));
     l.push(Span::styled(tail, t.f()));
     let mut v = vec![Line::from(l)];
+    if let Some(d) = x.diff.as_ref().filter(|_| x.out.as_ref().is_none_or(|o| o.1)) {
+        diff_lines(d, open, w, t, &mut v);
+        return v;
+    }
     if !open {
         return v;
     }
@@ -394,6 +421,43 @@ fn tool(x: &Tool, open: bool, w: usize, t: &Theme, secs: f32) -> Vec<Line<'stati
         }
     }
     v
+}
+
+/// A diff with the code itself coloured. Closed, it shows the first lines.
+fn diff_lines(d: &str, open: bool, w: usize, t: &Theme, v: &mut Vec<Line<'static>>) {
+    let name = d.lines().next().unwrap_or("").split("  +").next().unwrap_or("").trim_end_matches(" (new file)");
+    let lang = highlight::lang_of(std::path::Path::new(name));
+    let max = if open { MAX_LINES } else { 10 };
+    let body: Vec<String> = clean(d).lines().skip(1).map(String::from).collect();
+    for l in body.iter().take(max) {
+        let (col, sign) = match l.chars().next() {
+            Some('+') => (Some(t.ok), "+"),
+            Some('-') => (Some(t.err), "-"),
+            _ => (None, " "),
+        };
+        let mut s = vec![Span::styled("  │ ", t.fg(t.line))];
+        if l.starts_with("@@") {
+            s.push(Span::styled(fit(l, w.saturating_sub(5)), t.f()));
+            v.push(Line::from(s));
+            continue;
+        }
+        let bg = Style::new().bg(c(col.map_or(t.panel, |k| mix(t.bg, k, 0.13))));
+        let mut row = vec![Span::styled(format!("{sign} "), col.map_or(t.f(), |k| t.fg(k)))];
+        row.extend(highlight::code(lang, l.get(1..).unwrap_or(""), t));
+        let mut row = chop(row, w.saturating_sub(5).max(8)).swap_remove(0);
+        row.iter_mut().for_each(|x| x.style = bg.patch(x.style));
+        let used: usize = row.iter().map(|x| super::text::width(&x.content)).sum();
+        row.push(Span::styled(" ".repeat(w.saturating_sub(used + 5)), bg));
+        s.extend(row);
+        v.push(Line::from(s));
+    }
+    if body.len() > max {
+        let hint = if open { "" } else { "; click to expand" };
+        v.push(Line::from(vec![
+            Span::styled("  │ ", t.fg(t.line)),
+            Span::styled(format!("… {} more lines{hint}", body.len() - max), t.f()),
+        ]));
+    }
 }
 
 /// Lay JSON out for reading. Multi-line strings, which is how engines return

@@ -24,9 +24,8 @@ async fn app() -> App {
         d
     });
     let tools = Arc::new(Tools {
-        ws: Arc::new(Workspace::default()),
+        ws: Arc::new(Workspace::new(std::env::temp_dir())),
         mcp: Hub::start(&Default::default(), Places::default()),
-        cwd: std::env::temp_dir(),
     });
     let (atx, _) = unbounded_channel();
     let (_, shared) = Agent::new(&Config::default(), tools.clone(), atx);
@@ -54,7 +53,7 @@ async fn every_state_at_every_size() {
         frame(&mut a, w, h);
     }
     let b = a.tools.ws.open(&std::env::current_exe().unwrap()).unwrap();
-    a.on(Ui::Opened(b.img.path.clone(), Ok(b.clone())));
+    a.on(Ui::Opened(Ok(())));
     let f = b.an.functions[b.an.functions.len() / 2].addr;
     a.on(Ui::Agent(Event::Reasoning(HOSTILE.into())));
     a.on(Ui::Agent(Event::Text(HOSTILE.into())));
@@ -70,7 +69,9 @@ async fn every_state_at_every_size() {
         } else {
             HOSTILE.into()
         };
-        let out = Output { text, ok: i != 2, touched: vec![(f, f + 64)], focus: Some(f), ..Default::default() };
+        let file = Some(b.img.path.clone());
+        let diff = (i == 0).then(|| format!("src/a.rs  +1 -1\n@@ -1 +1 @@\n-{HOSTILE}\n+fn x() {{}}\n"));
+        let out = Output { file, diff, text, ok: i != 2, touched: vec![(f, f + 64)], focus: Some(f), ..Default::default() };
         a.on(Ui::Agent(Event::ToolEnd { id: i.to_string(), out, took: Duration::from_millis(5) }));
     }
     a.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
@@ -80,7 +81,7 @@ async fn every_state_at_every_size() {
     frame(&mut a, 160, 40);
     a.key(KeyEvent::from(KeyCode::Tab));
     assert!(a.side_focus);
-    for tab in '1'..='6' {
+    for tab in '1'..='7' {
         key(&mut a, tab);
         for k in [KeyCode::Down, KeyCode::PageDown, KeyCode::End, KeyCode::Up, KeyCode::Home] {
             a.key(KeyEvent::from(k));
@@ -123,7 +124,8 @@ async fn control_characters_never_reach_the_screen() {
 async fn long_sessions_stay_fast() {
     let mut a = app().await;
     let b = a.tools.ws.open(&std::env::current_exe().unwrap()).unwrap();
-    a.on(Ui::Opened(b.img.path.clone(), Ok(b)));
+    a.on(Ui::Opened(Ok(())));
+    drop(b);
     for i in 0..1500 {
         a.on(Ui::Agent(Event::Text(format!(
             "## Part {i}\n\nSome *text* with `code` at 0x140001000.\n\n```asm\n0x1000  mov eax, 1\n```\n"
@@ -142,4 +144,59 @@ async fn long_sessions_stay_fast() {
     let per = t.elapsed() / 50;
     eprintln!("frame time with 3000 blocks: {per:?}");
     assert!(per < Duration::from_millis(16), "{per:?} per frame");
+}
+
+#[tokio::test]
+async fn unrestricted_mode_needs_a_deliberate_yes() {
+    let mut a = app().await;
+    a.set_approval(riven::config::Approval::Unrestricted);
+    assert!(frame(&mut a, 120, 40).contains("Turn off all approvals?"));
+    key(&mut a, 'y');
+    assert!(frame(&mut a, 120, 40).contains("Turn off all approvals?"), "a key pressed at once must not count");
+    std::thread::sleep(Duration::from_millis(650));
+    key(&mut a, 'y');
+    let s = frame(&mut a, 120, 40);
+    assert!(s.contains(" ⚠ UNRESTRICTED ") && s.contains("The model can run any command"), "{s}");
+    a.command("approval", "ask");
+    assert!(!frame(&mut a, 120, 40).contains(" UNRESTRICTED "));
+    // Declining leaves the safe mode on.
+    a.command("approval", "unrestricted");
+    a.key(KeyEvent::from(KeyCode::Esc));
+    assert!(!frame(&mut a, 120, 40).contains(" UNRESTRICTED "));
+}
+
+#[tokio::test]
+async fn the_files_view_switches_between_binaries_and_code() {
+    let d = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    for f in ["one.exe", "two.exe"] {
+        std::fs::copy(&exe, d.path().join(f)).unwrap();
+    }
+    std::fs::create_dir(d.path().join("src")).unwrap();
+    std::fs::write(d.path().join("src/main.rs"), "fn main() {\n    let x = 1;\n}\n").unwrap();
+    let mut a = app().await;
+    let ws = a.tools.ws.clone();
+    ws.add_folder(d.path()).unwrap();
+    a.on(Ui::Listing(ws.project_files(100)));
+    a.command("files", "");
+    assert!(frame(&mut a, 160, 40).contains("analysing"));
+    ws.analyse(|| {});
+    a.on(Ui::Analysed);
+    for (w, h) in SIZES {
+        frame(&mut a, w, h);
+    }
+    a.side_focus = true;
+    let s = frame(&mut a, 160, 40);
+    assert!(s.contains("Binaries  2") && s.contains("main.rs") && s.contains("src/"), "{s}");
+    let first = if s.contains("▸ one.exe") { "two.exe" } else { "one.exe" };
+    // Choose the other binary: it becomes the target.
+    a.key(KeyEvent::from(if first == "two.exe" { KeyCode::Down } else { KeyCode::Up }));
+    a.key(KeyEvent::from(KeyCode::Enter));
+    assert_eq!(ws.current().unwrap().img.file_name(), first);
+    assert!(frame(&mut a, 160, 40).contains(first));
+    // Read the code.
+    key(&mut a, '1');
+    a.key(KeyEvent::from(KeyCode::End));
+    a.key(KeyEvent::from(KeyCode::Enter));
+    assert!(frame(&mut a, 160, 40).contains("let x = 1;"));
 }

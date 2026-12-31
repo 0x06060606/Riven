@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
+    Files,
     Map,
     Functions,
     Strings,
@@ -24,7 +25,8 @@ pub enum Tab {
     Findings,
 }
 
-pub const TABS: [(Tab, &str); 6] = [
+pub const TABS: [(Tab, &str); 7] = [
+    (Tab::Files, "Files"),
     (Tab::Map, "Map"),
     (Tab::Functions, "Functions"),
     (Tab::Strings, "Strings"),
@@ -35,16 +37,16 @@ pub const TABS: [(Tab, &str); 6] = [
 
 /// A scrolling list position.
 #[derive(Clone, Copy, Debug, Default)]
-struct Cursor {
-    at: usize,
-    top: usize,
+pub struct Cursor {
+    pub at: usize,
+    pub top: usize,
 }
 
 impl Cursor {
-    fn step(&mut self, by: isize, len: usize) {
+    pub fn step(&mut self, by: isize, len: usize) {
         self.at = self.at.saturating_add_signed(by).min(len.saturating_sub(1));
     }
-    fn show(&mut self, h: usize, len: usize) {
+    pub fn show(&mut self, h: usize, len: usize) {
         self.at = self.at.min(len.saturating_sub(1));
         if self.at < self.top {
             self.top = self.at;
@@ -207,6 +209,7 @@ impl Inspector {
                 let n = b.notes.read().unwrap();
                 n.findings.iter().map(|f| f.addr).chain(n.names.keys().map(|a| Some(*a))).nth(self.finds.at).flatten()
             }
+            Tab::Files => None,
             Tab::Map => b.img.entry,
             _ => self.here(),
         }
@@ -239,6 +242,7 @@ impl Inspector {
 
     pub fn move_by(&mut self, b: &Arc<Binary>, by: isize) {
         match self.tab {
+            Tab::Files => {}
             Tab::Map => self.map_top = self.map_top.saturating_add_signed(by),
             Tab::Functions => {
                 let n = self.functions(b).len();
@@ -292,7 +296,7 @@ impl Inspector {
         let page = self.body.height.saturating_sub(2).max(1) as isize;
         match k.code {
             KeyCode::Esc => return Ask::Leave,
-            KeyCode::Char(d @ '1'..='6') => self.tab = TABS[d as usize - '1' as usize].0,
+            KeyCode::Char(d @ '1'..='7') => self.tab = TABS[d as usize - '1' as usize].0,
             KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
                 let i = TABS.iter().position(|t| t.0 == self.tab).unwrap_or(0);
                 let next = matches!(k.code, KeyCode::Right | KeyCode::Char('l'));
@@ -351,13 +355,14 @@ impl Inspector {
         }
     }
 
-    pub fn click(&mut self, b: &Arc<Binary>, x: u16, y: u16) {
+    pub fn click(&mut self, b: Option<&Arc<Binary>>, x: u16, y: u16) {
         if y < self.body.y {
             if let Some(i) = self.tab_x.iter().position(|(lo, hi)| x >= *lo && x < *hi) {
                 self.tab = TABS[i].0;
             }
             return;
         }
+        let Some(b) = b else { return };
         let row = (y - self.body.y) as usize;
         let cur = match self.tab {
             Tab::Functions => &mut self.fns.2,
@@ -381,11 +386,8 @@ impl Inspector {
 
     // ---- drawing -----------------------------------------------------------
 
-    pub fn draw(&mut self, buf: &mut Buffer, area: Rect, t: &Theme, b: Option<&Arc<Binary>>, focus: bool) {
-        buf.set_style(area, Style::new().bg(c(t.panel)));
-        if area.width < 20 || area.height < 4 {
-            return;
-        }
+    /// Draw the row of tabs and work out where the body goes.
+    pub fn tabs(&mut self, buf: &mut Buffer, area: Rect, t: &Theme, focus: bool) {
         self.tab_x.clear();
         let mut x = area.x + 1;
         let short = area.width < 58;
@@ -410,6 +412,40 @@ impl Inspector {
         }
         let body = Rect { x: area.x + 1, y: area.y + 2, width: area.width - 2, height: area.height - 2 };
         self.body = body;
+    }
+
+    pub fn body(&self) -> Rect {
+        self.body
+    }
+
+    /// Paint lines into the body, filling selected rows to the edge.
+    pub fn paint(buf: &mut Buffer, body: Rect, lines: &[Line]) {
+        for (i, l) in lines.iter().take(body.height as usize).enumerate() {
+            let y = body.y + i as u16;
+            buf.set_line(body.x, y, l, body.width);
+            if let Some(bg) = l.style.bg {
+                buf.set_style(Rect { y, height: 1, ..body }, Style::new().bg(bg));
+            }
+        }
+    }
+
+    /// What the selected instruction refers to.
+    pub fn code_target(&self) -> Option<u64> {
+        let c = self.code.as_ref().filter(|_| self.tab == Tab::Code)?;
+        c.insns.get(c.cur.at)?.target
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub fn draw(&mut self, buf: &mut Buffer, area: Rect, t: &Theme, b: Option<&Arc<Binary>>, focus: bool) {
+        buf.set_style(area, Style::new().bg(c(t.panel)));
+        if area.width < 20 || area.height < 4 {
+            return;
+        }
+        self.tabs(buf, area, t, focus);
+        let body = self.body;
         let Some(b) = b else {
             let msg = ["No target open.", "", "Type /open and a path, or", "drop a file on the terminal."];
             for (i, m) in msg.iter().enumerate().take(body.height as usize) {
@@ -419,6 +455,7 @@ impl Inspector {
         };
         let (w, h) = (body.width as usize, body.height as usize);
         let lines = match self.tab {
+            Tab::Files => vec![], // drawn by the app, which owns the file list
             Tab::Map => self.map(b, w, h, t),
             Tab::Functions => self.fn_lines(b, w, h, t, focus),
             Tab::Strings => self.str_lines(b, w, h, t, focus),
@@ -426,14 +463,7 @@ impl Inspector {
             Tab::Hex => self.hex_lines(b, w, h, t),
             Tab::Findings => self.find_lines(b, w, h, t, focus),
         };
-        for (i, l) in lines.iter().take(h).enumerate() {
-            buf.set_line(body.x, body.y + i as u16, l, body.width);
-            // A selected row is filled to the edge.
-            if let Some(bg) = l.style.bg {
-                let row = Rect { y: body.y + i as u16, height: 1, ..body };
-                buf.set_style(row, Style::new().bg(bg));
-            }
-        }
+        Self::paint(buf, body, &lines);
     }
 
     fn filter_line(&self, q: &str, n: usize, all: usize, extra: &str, t: &Theme) -> Line<'static> {
@@ -458,15 +488,26 @@ impl Inspector {
         let hint = if self.fns.3 { " functions, largest first" } else { " functions   / filter   s by size" };
         let mut out = vec![self.filter_line(&self.fns.0.clone(), n, b.an.functions.len(), hint, t)];
         let aw = addr_width(b);
+        let ported: std::collections::HashSet<u64> = b.notes.read().unwrap().ports.keys().copied().collect();
         for (i, f) in self.functions(b).iter().enumerate().skip(cur.top).take(h) {
             let (size, refs) = (f.end - f.addr, b.xrefs_to(f.addr, f.addr + 1).len());
             let known = b.is_named(f.addr);
             let nw = w.saturating_sub(aw + 16);
-            let name = fit(&clean(&b.label(f.addr).unwrap_or_default()), nw);
+            let tick = if ported.contains(&f.addr) { "✓ " } else { "" };
+            let name = fit(&format!("{tick}{}", clean(&b.label(f.addr).unwrap_or_default())), nw);
             let pad = nw - width(&name);
             let l = Line::from(vec![
                 Span::styled(format!("{:<aw$} ", format!("{:#x}", f.addr)), t.fg(t.addr)),
-                Span::styled(name, if known { t.t() } else { t.d() }),
+                Span::styled(
+                    name,
+                    if !tick.is_empty() {
+                        t.fg(t.ok)
+                    } else if known {
+                        t.t()
+                    } else {
+                        t.d()
+                    },
+                ),
                 Span::raw(" ".repeat(pad)),
                 Span::styled(
                     format!("{:>8}", bytes(size).replace(" KiB", "K").replace(" MiB", "M").replace(" B", "")),
@@ -715,7 +756,7 @@ impl Inspector {
     }
 }
 
-fn mark(l: Line<'static>, on: bool, focus: bool, t: &Theme) -> Line<'static> {
+pub fn mark(l: Line<'static>, on: bool, focus: bool, t: &Theme) -> Line<'static> {
     if on { l.style(Style::new().bg(c(if focus { t.line } else { t.raised }))) } else { l }
 }
 

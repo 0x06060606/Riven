@@ -20,6 +20,8 @@ pub struct Binary {
     pub an: Analysis,
     names: HashMap<u64, String>,
     by_name: HashMap<String, u64>,
+    /// Overloads share a demangled name; these have more than one address.
+    overloads: HashMap<String, Vec<u64>>,
     pub signals: Vec<Signal>,
     pub caps: Vec<(&'static str, Vec<String>)>,
     pub notes: RwLock<Notes>,
@@ -59,7 +61,16 @@ impl Binary {
         for s in img.symbols.iter().filter(|s| s.is_func) {
             by_name.insert(s.name.clone(), s.addr);
         }
-        Binary { img, an, names, by_name, signals, caps, notes: RwLock::new(notes), took: t.elapsed() }
+        let mut overloads: HashMap<String, Vec<u64>> = HashMap::new();
+        let funcs = img.symbols.iter().filter(|s| s.is_func).map(|s| (&s.name, s.addr));
+        for (n, a) in funcs.chain(img.exports.iter().map(|e| (&e.0, e.1))) {
+            let v = overloads.entry(n.clone()).or_default();
+            if !v.contains(&a) {
+                v.push(a);
+            }
+        }
+        overloads.retain(|_, v| v.len() > 1);
+        Binary { img, an, names, by_name, overloads, signals, caps, notes: RwLock::new(notes), took: t.elapsed() }
     }
 
     // ---- names -------------------------------------------------------------
@@ -101,6 +112,12 @@ impl Binary {
         if let Some(o) = t.strip_prefix("off:") {
             let Some(o) = parse_num(o) else { bail!("`{t}` is not a file offset") };
             return self.img.off_to_va(o as usize).ok_or_else(|| anyhow::anyhow!("file offset {o:#x} is not mapped"));
+        }
+        if let Some(v) = self.overloads.get(t)
+            && !self.notes.read().unwrap().names.values().any(|n| n == t)
+        {
+            let l: Vec<String> = v.iter().take(12).map(|a| format!("{a:#x}")).collect();
+            bail!("`{t}` has {} overloads; use an address: {}", v.len(), l.join(", "));
         }
         if let Some(a) = self.lookup(t) {
             return Ok(a);

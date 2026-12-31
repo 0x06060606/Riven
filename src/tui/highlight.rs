@@ -222,6 +222,21 @@ const TYPES: &[&str] = &[
     "wchar_t",
 ];
 
+/// The language of a file, by its name.
+pub fn lang_of(p: &std::path::Path) -> &'static str {
+    match p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
+        "py" => "python",
+        "sh" | "ps1" | "bash" | "cmake" => "sh",
+        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" => "toml",
+        "rb" => "ruby",
+        "yar" | "yara" => "yara",
+        "asm" | "s" | "nasm" => "asm",
+        "diff" | "patch" => "diff",
+        "txt" | "md" | "log" | "csv" | "json" | "def" | "" => "text",
+        _ => "c",
+    }
+}
+
 pub fn code(lang: &str, s: &str, t: &Theme) -> Vec<Span<'static>> {
     match lang {
         "asm" | "nasm" | "x86asm" | "assembly" | "armasm" | "arm" | "disasm" => return listing(s, t),

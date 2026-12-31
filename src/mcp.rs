@@ -86,7 +86,11 @@ pub struct Places {
 impl Places {
     fn fill(&self, s: &str) -> String {
         let target = self.target.clone().unwrap_or_else(|| self.cwd.clone());
-        let dir = if self.target.is_some() { target.parent().unwrap_or(&self.cwd) } else { &self.cwd };
+        let dir = match &self.target {
+            Some(t) if t.is_dir() => t,
+            Some(t) => t.parent().unwrap_or(&self.cwd),
+            None => &self.cwd,
+        };
         let mut s = s
             .replace("{cwd}", &self.cwd.to_string_lossy())
             .replace("{target_dir}", &dir.to_string_lossy())
@@ -216,7 +220,7 @@ impl Hub {
             _ => (name, args),
         };
         match self.find(name) {
-            Some((_, t)) if !t.safe => Risk::Act { what: args.to_string(), scope: name.into() },
+            Some((_, t)) if !t.safe => Risk::Act { what: args.to_string(), scope: name.into(), edit: false },
             _ => Risk::Safe,
         }
     }

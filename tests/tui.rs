@@ -160,7 +160,7 @@ fn a_whole_session() {
     // The inspector followed the agent to the function it read.
     t.wait("callers");
     // Browse: functions, filter, open.
-    t.keys("\t2/entry\r\r");
+    t.keys("\t3/entry\r\r");
     t.wait("entry  ");
     t.keys("\t");
     // Resizing must not lose anything.

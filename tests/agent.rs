@@ -118,7 +118,7 @@ struct Rig {
 
 async fn rig(m: &Mock, window: usize, mcp: BTreeMap<String, McpServer>, api: Api) -> Rig {
     let hub = Hub::start(&mcp, Places::default());
-    let tools = Arc::new(Tools { ws: Arc::new(Workspace::default()), mcp: hub, cwd: std::env::temp_dir() });
+    let tools = Arc::new(Tools { ws: Arc::new(Workspace::new(std::env::temp_dir())), mcp: hub });
     let (tx, ev) = unbounded_channel();
     let (mut a, shared) = Agent::new(&Config::default(), tools.clone(), tx);
     let p = Provider { base_url: m.url.clone(), api, ..Default::default() };
@@ -340,4 +340,97 @@ async fn large_mcp_catalogues_go_through_search() {
     assert_eq!(res(2), "pseudocode");
     assert!(res(3).contains("declined"), "tools not marked read-only need approval");
     assert_eq!(srv.seen.lock().unwrap()[3]["params"]["name"], "tool_7");
+}
+
+#[tokio::test]
+async fn edits_mode_writes_code_but_still_asks_for_commands() {
+    let d = tempfile::tempdir().unwrap();
+    let m = mock(vec![
+        calls(&[("write_file", json!({"path": "src/lib.rs", "content": "pub fn a() {}\n"}))]),
+        calls(&[
+            ("edit_file", json!({"path": "src/lib.rs", "old": "a()", "new": "b()"})),
+            ("run_command", json!({"command": "echo hi"})),
+        ]),
+        calls(&[
+            ("write_file", json!({"path": "../escape.txt", "content": "x"})),
+            ("write_file", json!({"path": ".git/hooks/x", "content": "x"})),
+        ]),
+        text("done"),
+        text("ok"),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.tools.ws.set_project(d.path()).unwrap();
+    *r.shared.approval.write().unwrap() = Approval::Edits;
+    let ev = r.turn("write it", || Decision::No).await;
+    assert_eq!(error(&ev), None);
+    let root = r.tools.ws.project();
+    assert_eq!(std::fs::read_to_string(root.join("src/lib.rs")).unwrap(), "pub fn b() {}\n");
+    assert!(!root.join("../escape.txt").exists() && !root.join(".git").exists());
+    let ok: Vec<bool> = ev.iter().filter_map(|e| if let Event::ToolEnd { out, .. } = e { Some(out.ok) } else { None }).collect();
+    assert_eq!(ok, [true, true, false, false, false]);
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, Event::ToolEnd { out, .. } if out.diff.as_deref().is_some_and(|d| d.contains("+pub fn b()"))))
+    );
+    // Undo removes the turn's work, and the model hears about it.
+    r.tools.ws.undo().unwrap();
+    assert!(!root.join("src/lib.rs").exists());
+    r.turn("next", || Decision::No).await;
+    let seen = m.seen.lock().unwrap();
+    assert!(seen[4]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains("undid"));
+}
+
+#[tokio::test]
+async fn unrestricted_mode_never_asks() {
+    let d = tempfile::tempdir().unwrap();
+    let out = d.path().join("anywhere.txt");
+    let m = mock(vec![
+        calls(&[("run_command", json!({"command": "echo ran"})), ("write_file", json!({"path": out, "content": "x"}))]),
+        text("done"),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    *r.shared.approval.write().unwrap() = Approval::Unrestricted;
+    r.turn("go", || panic!("must not ask")).await;
+    assert!(out.exists());
+    let seen = m.seen.lock().unwrap();
+    assert!(seen[1]["messages"].to_string().contains("ran"));
+}
+
+#[tokio::test]
+async fn tools_read_any_file_of_the_workspace() {
+    let d = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    for f in ["one.exe", "two.exe"] {
+        std::fs::copy(&exe, d.path().join(f)).unwrap();
+    }
+    let m = mock(vec![
+        calls(&[
+            ("workspace", json!({})),
+            ("overview", json!({"file": "two"})),
+            ("overview", json!({"file": "nope"})),
+            ("search_workspace", json!({"pattern": "riven", "in": "strings", "limit": 2})),
+        ]),
+        text("done"),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.tools.ws.add_folder(d.path()).unwrap();
+    r.tools.ws.analyse(|| {});
+    r.turn("compare", || Decision::No).await;
+    let seen = m.seen.lock().unwrap();
+    // The first message already describes the workspace.
+    assert!(seen[0]["messages"][1]["content"].as_str().unwrap().contains("two.exe"));
+    let res: Vec<&str> = seen[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert!(res[0].contains("one.exe") && res[0].contains("2 binaries"), "{}", res[0]);
+    assert!(res[1].starts_with("two.exe"));
+    assert!(res[2].contains("no binary named"));
+    assert!(res[3].contains("in 2 of 2"), "{}", res[3]);
 }
