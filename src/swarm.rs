@@ -53,7 +53,7 @@ pub fn def(workers: usize) -> ToolDef {
              Afterwards check the reports, connect the parts and build."
         ),
         parameters: json!({"type": "object", "properties": {
-            "brief": {"type": "string", "description": "What every worker has to know or do: the goal, conventions, facts established so far with addresses. They see nothing of this conversation"},
+            "brief": {"type": "string", "description": "What every worker has to know or do: the goal, conventions, facts established so far with addresses. They see nothing of this conversation. To show them an image from it, copy its [image …] marker"},
             "functions": {"type": "object", "description": "Divide functions into one task per batch; `brief` says what to do with them", "properties": {
                 "todo": {"type": "string", "enum": ["name", "rewrite", "all"], "description": "name: only functions without a name. rewrite: only those not marked as rewritten. all: every one. Default name"},
                 "filter": {"type": "string", "description": "Case-insensitive regex on the name"}}},

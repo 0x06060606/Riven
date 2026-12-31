@@ -336,3 +336,44 @@ async fn a_swarm_shows_what_each_worker_does() {
     a.on(Ui::Agent(Event::ToolEnd { id: "s".into(), out, took: Duration::from_secs(9) }));
     assert!(frame(&mut a, 160, 40).contains("2 of 4 workers finished"));
 }
+
+#[tokio::test]
+async fn images_are_added_to_the_message() {
+    use riven::picture::{Pasted, from_file, keep};
+    let mut a = app().await;
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("my shot.PNG");
+    image::RgbImage::from_pixel(30, 20, image::Rgb([1, 2, 3])).save_with_format(&f, image::ImageFormat::Png).unwrap();
+    // Dropping the file types its path. It is read, not opened as a binary.
+    for drop_it in [true, false] {
+        a.input.set("");
+        if drop_it {
+            a.paste(&format!("\"{}\"", f.display()));
+        } else {
+            a.paste_raw(&f.display().to_string());
+            a.submit();
+        }
+        assert_eq!(a.input.text, "");
+        assert!(a.talk.items.is_empty() && a.tools.ws.entries().is_empty());
+        // Nothing can be sent while the image is still on its way.
+        a.input.set("what is this?");
+        a.submit();
+        assert_eq!(a.input.text, "what is this?");
+        a.on(Ui::Pasted(from_file(&f).map(|m| vec![Pasted::Image(m)]).map_err(|e| e.to_string())));
+    }
+    assert!(a.input.text.starts_with("what is this? [image ") && a.input.text.ends_with(" 30x20] "), "{}", a.input.text);
+    a.on(Ui::Agent(Event::Steered(a.input.text.clone())));
+    assert!(frame(&mut a, 120, 40).contains("what is this? [image 30x20]"));
+    a.key(KeyEvent::from(KeyCode::Backspace));
+    a.key(KeyEvent::from(KeyCode::Backspace));
+    assert_eq!(a.input.text, "what is this? ", "the image goes as a whole");
+    a.on(Ui::Pasted(Err("there is no image on the clipboard".into())));
+    assert!(frame(&mut a, 160, 40).contains("there is no image"));
+    std::fs::write(&f, "not an image").unwrap();
+    assert!(from_file(&f).is_err());
+    assert!(keep(image::RgbImage::new(0, 0).into()).is_err());
+    // An ordinary path in a paste stays text.
+    a.input.set("");
+    a.paste(&d.path().display().to_string());
+    assert_eq!(a.input.text, d.path().display().to_string());
+}

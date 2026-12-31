@@ -18,12 +18,13 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 clap = { version = "4", features = ["derive"] }
 cpp_demangle = "0.6"
 crossterm = { version = "0.29", features = ["event-stream"] }
 directories = "6"
 futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 iced-x86 = { version = "1", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
 memchr = "2"
 miniz_oxide = { version = "0.8", features = ["with-alloc"] }

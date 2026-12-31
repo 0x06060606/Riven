@@ -14,6 +14,7 @@ use crate::config::{self, Config, PRESETS, State};
 use crate::goal::{Goal, Status as GoalStatus};
 use crate::llm::{Client, ModelInfo, Msg, Usage};
 use crate::mcp::Status;
+use crate::picture::{self, Pasted};
 use crate::re::Binary;
 use crate::session;
 use crate::swarm;
@@ -45,11 +46,14 @@ pub enum Ui {
     /// Local model servers that answered.
     Local(Vec<String>),
     Engines,
+    /// What was on the clipboard, or images read from files.
+    Pasted(Result<Vec<Pasted>, String>),
 }
 
 pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("goal", "[objective | pause | resume | clear]", "Set an objective and work until it is met"),
     ("swarm", "<task>", "Divide a large job between several agents that work at the same time"),
+    ("image", "[path]", "Add an image from the clipboard or a file to your message"),
     ("open", "<path>", "Open a binary, or a folder of them"),
     ("files", "", "Show the workspace: binaries and code"),
     ("project", "[folder]", "Choose the folder code is written to"),
@@ -80,6 +84,7 @@ const KEYS: &str = "\
 | Ctrl+J, Alt+Enter | New line |
 | / | Commands |
 | @ | Mention a function |
+| Ctrl+V, Alt+V | Paste, also an image. Some terminals keep Ctrl+V for themselves; Alt+V then works |
 | Tab | Move to the inspector, or complete |
 | Shift+Tab | Switch approval mode |
 | Esc | Interrupt |
@@ -158,6 +163,8 @@ pub struct App {
     context: usize,
     work: Option<Work>,
     opening: Option<String>,
+    /// Images still being read.
+    reading: usize,
     local: Vec<String>,
     born: Instant,
     pub motion: bool,
@@ -223,6 +230,7 @@ impl App {
             context: 0,
             work: None,
             opening: None,
+            reading: 0,
             local: vec![],
             born: Instant::now(),
             toast: None,
@@ -690,9 +698,17 @@ impl App {
         if !raw.contains('\n') {
             let v = self.paths(&raw);
             if v.iter().all(|p| p.is_absolute() && p.exists()) {
+                if picture::all_pictures(&v) {
+                    // Not sent yet: an image usually comes with a question.
+                    self.input.set("");
+                    return self.attach(v);
+                }
                 self.input.take();
                 return self.open(v);
             }
+        }
+        if self.reading > 0 {
+            return self.toast("one moment, the image is still being read");
         }
         if self.client.is_none() {
             // Keep the text so nothing typed is lost.
@@ -800,6 +816,11 @@ impl App {
                 }
             }
             "goal" => self.goal(args),
+            "image" if args.is_empty() => self.paste_clipboard(),
+            "image" => {
+                let v = self.paths(args).into_iter().map(|p| self.cwd.join(p)).collect();
+                self.attach(v);
+            }
             "swarm" if self.cfg.swarm_workers == 0 => self.toast("swarms are off: swarm_workers is 0 in config.toml"),
             "swarm" if args.is_empty() => self.input.set("/swarm "),
             "swarm" if self.client.is_none() => {
@@ -982,7 +1003,7 @@ impl App {
         s.push_str("## Conversation\n\n");
         for i in &self.talk.items {
             match &i.block {
-                Block::User(t) => s.push_str(&format!("**You:** {t}\n\n")),
+                Block::User(t) => s.push_str(&format!("**You:** {}\n\n", picture::tidy(t))),
                 Block::Text { text, .. } => s.push_str(&format!("{text}\n\n")),
                 Block::Tool(t) => {
                     let (e, n) = title(&t.name, &t.args);
@@ -1098,6 +1119,13 @@ impl App {
                 }
             }
             Ui::Listing(v) => self.files.code = v,
+            Ui::Pasted(r) => {
+                self.reading = self.reading.saturating_sub(1);
+                match r {
+                    Ok(v) => v.into_iter().for_each(|p| self.insert(p)),
+                    Err(e) => self.toast(e),
+                }
+            }
             Ui::Models(id, r) if self.provider.as_deref() == Some(&id) => {
                 let picking = self.picker.as_ref().is_some_and(|p| p.title.starts_with("Model"));
                 match r {
@@ -1333,8 +1361,52 @@ impl App {
 
     // ---- input -------------------------------------------------------------
 
+    /// Read the clipboard, for an image or for text. On another thread, because
+    /// a large screenshot takes a moment.
+    fn paste_clipboard(&mut self) {
+        self.read(picture::from_clipboard);
+    }
+
+    /// Add image files to the message.
+    fn attach(&mut self, v: Vec<PathBuf>) {
+        self.read(move || v.iter().map(|p| picture::from_file(p).map(Pasted::Image)).collect());
+    }
+
+    fn read(&mut self, f: impl FnOnce() -> anyhow::Result<Vec<Pasted>> + Send + 'static) {
+        self.reading += 1;
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            // A damaged image must not leave the message box waiting.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let r = r.unwrap_or_else(|_| Err(anyhow::anyhow!("the image could not be read")));
+            let _ = tx.send(Ui::Pasted(r.map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    fn insert(&mut self, p: Pasted) {
+        match p {
+            Pasted::Text(t) => self.input.insert(&t.replace("\r\n", "\n").replace('\r', "\n")),
+            Pasted::Image(m) => {
+                let glued = self.input.text[..self.input.at].chars().next_back().is_some_and(|c| !c.is_whitespace());
+                self.input.insert(&format!("{}{m} ", if glued { " " } else { "" }));
+            }
+        }
+    }
+
     pub fn paste(&mut self, s: &str) {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        if self.prompt.is_none() && self.picker.is_none() && self.approvals.is_empty() {
+            // Terminals paste nothing when the clipboard holds an image.
+            if s.is_empty() {
+                self.side_focus = false;
+                return self.paste_clipboard();
+            }
+            let v = if s.trim().contains('\n') { vec![] } else { self.paths(&s) };
+            if v.iter().all(|p| p.is_absolute()) && picture::all_pictures(&v) {
+                self.side_focus = false;
+                return self.attach(v);
+            }
+        }
         if let Some(p) = &mut self.prompt {
             p.input.insert(s.trim());
         } else if let Some(p) = &mut self.picker {
@@ -1543,6 +1615,12 @@ impl App {
             KeyCode::Up if k.modifiers.contains(KeyModifiers::SHIFT) => return self.talk.scroll(1),
             KeyCode::Down if k.modifiers.contains(KeyModifiers::SHIFT) => return self.talk.scroll(-1),
             _ => {}
+        }
+        let modified = k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        // Ctrl and Alt together are AltGr, which types a character.
+        if k.code == KeyCode::Char('v') && modified && !k.modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            self.side_focus = false;
+            return self.paste_clipboard();
         }
         if self.side_focus {
             return self.side_key(k);
@@ -1914,7 +1992,7 @@ impl App {
             y += 1;
         }
         for q in queued.iter().take(3) {
-            let s = fit(&clean(&q.replace('\n', " ")), cw.saturating_sub(12) as usize);
+            let s = fit(&clean(&picture::tidy(q).replace('\n', " ")), cw.saturating_sub(12) as usize);
             buf.set_line(chat.x, y, &Line::from(vec![Span::styled("  ↳ queued  ", t.f()), Span::styled(s, t.d())]), cw);
             y += 1;
         }
@@ -2035,7 +2113,7 @@ impl App {
         tail.push(Span::styled(format!(" · {} steps", g.steps), t.f()));
         tail.push(Span::styled(word, t.fg(col)));
         let used: usize = tail.iter().map(|s| width(&s.content)).sum();
-        let text = fit(&clean(&g.text.replace('\n', " ")), (r.width as usize).saturating_sub(used + 7));
+        let text = fit(&clean(&picture::tidy(&g.text).replace('\n', " ")), (r.width as usize).saturating_sub(used + 7));
         let mut l = vec![Span::styled("  ◎ ", t.fg(col)), Span::styled(format!("{text}  "), t.t())];
         l.extend(tail);
         buf.set_line(r.x, r.y, &Line::from(l), r.width);

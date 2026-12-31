@@ -312,7 +312,7 @@ impl Clip {
     }
 }
 
-fn base64(d: &[u8]) -> String {
+pub(crate) fn base64(d: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut o = String::new();
     for c in d.chunks(3) {

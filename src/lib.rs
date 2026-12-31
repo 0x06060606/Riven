@@ -5,6 +5,7 @@ pub mod config;
 pub mod goal;
 pub mod llm;
 pub mod mcp;
+pub mod picture;
 pub mod re;
 pub mod session;
 pub mod swarm;

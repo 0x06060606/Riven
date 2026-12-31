@@ -257,7 +257,7 @@ fn render(b: &Block, open: bool, w: usize, t: &Theme, secs: f32) -> Vec<Line<'st
     match b {
         Block::User(s) => {
             let bg = Style::new().bg(c(t.raised));
-            let runs = [(clean(s), t.bold().patch(bg))];
+            let runs = [(clean(&crate::picture::tidy(s)), t.bold().patch(bg))];
             let mut v = wrap(&runs, w.saturating_sub(4).max(4), &[], &[]);
             let n = v.len().max(1) as f32;
             for (i, l) in v.iter_mut().enumerate() {

@@ -42,12 +42,21 @@ Riven asks for a model the first time and remembers it. You can also browse a bi
 | Tab | Move to the inspector |
 | `/` and `@` | Commands, and mentioning a function |
 | Ctrl+P | Command palette, with ready-made questions |
+| Ctrl+V or Alt+V | Paste, also an [image](#images) |
 | Ctrl+O | Expand tool output |
 | Shift+Tab | Switch [approval mode](#approval-modes) |
 | Esc | Interrupt |
 | F1 | All keys and commands |
 
 Drag to select and copy. Drop a file on the terminal and press Enter to open it.
+
+## Images
+
+Paste a screenshot into the message box to ask about it: an error message, a hex view, a dialog you want to find in the code. Alt+V always works. Ctrl+V works too where the terminal passes it on; Windows Terminal, for one, can keep it for itself. You can also drop an image file on the terminal, or use `/image` with or without a path.
+
+The image appears as `[image 1280x720]`, wherever the cursor is, and Backspace removes it as a whole. PNG, JPEG, GIF, WebP and BMP work, and anything over 2048 pixels is scaled down. Images are kept in Riven's data folder, so that a resumed session still has them, and are sent to your model provider with every request of that conversation.
+
+The model must be able to see images. If the provider refuses them, Riven says so and goes on without. Over SSH the clipboard is the remote computer's, so use `/image <path>` there.
 
 ## Workspaces
 

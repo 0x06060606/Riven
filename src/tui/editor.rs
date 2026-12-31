@@ -1,6 +1,7 @@
 //! The message box: a small multi-line editor with history.
 
 use super::text::width;
+use crate::picture;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -41,19 +42,32 @@ impl Editor {
         self.browsing = None;
     }
 
+    // The marker of an image counts as one character.
     fn prev(&self) -> usize {
+        if let Some(i) = picture::marker_before(&self.text[..self.at]) {
+            return i;
+        }
         self.text[..self.at].grapheme_indices(true).next_back().map_or(0, |g| g.0)
     }
     fn next(&self) -> usize {
+        if let Some(n) = picture::marker_after(&self.text[self.at..]) {
+            return self.at + n;
+        }
         self.at + self.text[self.at..].graphemes(true).next().map_or(0, str::len)
     }
     fn word_left(&self) -> usize {
         let s = self.text[..self.at].trim_end();
+        if let Some(i) = picture::marker_before(s) {
+            return i;
+        }
         s.rfind(|c: char| c.is_whitespace()).map_or(0, |i| i + s[i..].chars().next().unwrap().len_utf8())
     }
     fn word_right(&self) -> usize {
         let s = &self.text[self.at..];
         let skip = s.len() - s.trim_start().len();
+        if let Some(n) = picture::marker_after(&s[skip..]) {
+            return self.at + skip + n;
+        }
         s[skip..].find(char::is_whitespace).map_or(self.text.len(), |i| self.at + skip + i)
     }
     fn line_start(&self) -> usize {
@@ -219,6 +233,24 @@ mod tests {
         press(&mut e, KeyCode::Down, KeyModifiers::NONE);
         press(&mut e, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(e.text, "draft");
+    }
+
+    #[test]
+    fn an_image_is_one_character() {
+        let m = "[image 0123456789ab 1x1]";
+        let mut e = Editor::default();
+        e.insert(&format!("a {m} b"));
+        press(&mut e, KeyCode::Left, KeyModifiers::NONE);
+        press(&mut e, KeyCode::Left, KeyModifiers::NONE);
+        press(&mut e, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(e.at, 2);
+        press(&mut e, KeyCode::Right, KeyModifiers::CONTROL);
+        assert_eq!(e.at, 2 + m.len());
+        press(&mut e, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(e.text, "a  b");
+        e.set(format!("a {m} "));
+        press(&mut e, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(e.text, "a ");
     }
 
     #[test]

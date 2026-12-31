@@ -2,11 +2,11 @@
 
 use super::*;
 
-pub fn body(model: &str, req: &Request, origin: &str) -> Value {
+pub fn body(model: &str, req: &Request, origin: &str, sees: bool) -> Value {
     let mut input = Vec::new();
     for m in req.msgs {
         match m {
-            Msg::User { text } => input.push(json!({"role": "user", "content": text})),
+            Msg::User { text } => input.push(json!({"role": "user", "content": content(text, sees)})),
             Msg::Tool { id, content, .. } => {
                 input.push(json!({"type": "function_call_output", "call_id": id, "output": content}))
             }
@@ -36,6 +36,18 @@ pub fn body(model: &str, req: &Request, origin: &str) -> Value {
             .collect();
     }
     b
+}
+
+fn content(text: &str, sees: bool) -> Value {
+    if !sees {
+        return json!(picture::left_out(text));
+    }
+    let Some(parts) = picture::parts(text) else { return json!(text) };
+    let part = |p: &picture::Part| match p {
+        picture::Part::Text(t) => json!({"type": "input_text", "text": t}),
+        picture::Part::Image(url) => json!({"type": "input_image", "image_url": url}),
+    };
+    parts.iter().map(part).collect()
 }
 
 #[derive(Default)]
@@ -174,9 +186,9 @@ mod tests {
         r.msg.origin = "o".into();
         let msgs = [Msg::Assistant(r.msg), Msg::Tool { id: "c1".into(), name: "xrefs".into(), content: "none".into(), ok: true }];
         let req = Request { system: "s", msgs: &msgs, tools: &[] };
-        let same = body("m", &req, "o");
+        let same = body("m", &req, "o", true);
         assert_eq!(same["input"][0]["encrypted_content"], "zz");
-        let other = body("m", &req, "p");
+        let other = body("m", &req, "p", true);
         assert_eq!(other["input"][0]["content"], "hi");
         assert_eq!(other["input"][1]["type"], "function_call");
     }

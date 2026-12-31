@@ -400,7 +400,8 @@ impl Agent {
         self.emit(Event::TurnStart);
         self.tools.ws.begin_turn();
         if self.meta.title.is_empty() {
-            self.meta.title = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+            self.meta.title =
+                crate::picture::tidy(&text).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
         }
         let text = self.with_target(text);
         self.msgs.push(Msg::User { text });

@@ -5,6 +5,7 @@ pub mod responses;
 pub mod sse;
 
 use crate::config::{Api, Provider};
+use crate::picture;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -158,6 +159,8 @@ pub struct Client {
     pub provider: Provider,
     pub model: String,
     no_stream_options: AtomicBool,
+    /// The model turned out not to take images.
+    blind: AtomicBool,
 }
 
 const MAX_ATTEMPTS: u32 = 5;
@@ -188,7 +191,14 @@ impl Client {
             .connect_timeout(Duration::from_secs(15))
             .tcp_nodelay(true)
             .build()?;
-        Ok(Client { http, provider_id: provider_id.into(), provider, model, no_stream_options: AtomicBool::new(false) })
+        Ok(Client {
+            http,
+            provider_id: provider_id.into(),
+            provider,
+            model,
+            no_stream_options: AtomicBool::new(false),
+            blind: AtomicBool::new(false),
+        })
     }
 
     pub fn origin(&self) -> String {
@@ -247,9 +257,10 @@ impl Client {
 
     fn body(&self, req: &Request) -> Value {
         let origin = self.origin();
+        let sees = !self.blind.load(Ordering::Relaxed);
         let mut b = match self.provider.api {
-            Api::Chat => chat::body(&self.model, req, &origin, !self.no_stream_options.load(Ordering::Relaxed)),
-            Api::Responses => responses::body(&self.model, req, &origin),
+            Api::Chat => chat::body(&self.model, req, &origin, !self.no_stream_options.load(Ordering::Relaxed), sees),
+            Api::Responses => responses::body(&self.model, req, &origin, sees),
         };
         if let Some(t) = self.provider.temperature {
             b["temperature"] = json!(t);
@@ -333,6 +344,7 @@ impl Client {
             provider: self.provider.clone(),
             model: model.into(),
             no_stream_options: AtomicBool::new(self.no_stream_options.load(Ordering::Relaxed)),
+            blind: AtomicBool::new(false),
         }
     }
 
@@ -410,6 +422,13 @@ impl Client {
             }
             if is_overflow(status, &low) {
                 return Err(Fail::Fatal(LlmError::ContextOverflow(msg)));
+            }
+            // The image stays in the history, so without this every later
+            // message would fail as well.
+            let images = req.msgs.iter().any(|m| matches!(m, Msg::User { text } if picture::count(text) > 0));
+            if images && about_images(status, &low) && !self.blind.swap(true, Ordering::Relaxed) {
+                on(Delta::Notice(format!("{msg}. Asking again without the images: {} does not seem to take them", self.model)));
+                return Err(Fail::Again);
             }
             // An exhausted balance is reported as 429 but will not clear by waiting.
             let quota = low.contains("insufficient_quota") || low.contains("insufficient balance");
@@ -513,6 +532,14 @@ fn is_cyber_refusal(error: &str) -> bool {
     error.contains("refusal") && (error.contains("cyber") || error.contains("violative cyber content"))
 }
 
+/// Whether a request was refused because of the images in it.
+fn about_images(status: u16, low: &str) -> bool {
+    matches!(status, 400 | 404 | 415 | 422 | 500 | 501)
+        && ["image", "vision", "multimodal", "multi-modal", "content must be a string", "expected a string"]
+            .iter()
+            .any(|p| low.contains(p))
+}
+
 fn is_overflow(status: u16, low: &str) -> bool {
     matches!(status, 400 | 413 | 422)
         && [
@@ -587,7 +614,7 @@ pub fn estimate_tokens(s: &str) -> usize {
 
 pub fn msg_tokens(m: &Msg) -> usize {
     8 + match m {
-        Msg::User { text } => estimate_tokens(text),
+        Msg::User { text } => estimate_tokens(text) + picture::count(text) * picture::TOKENS,
         Msg::Assistant(a) => estimate_tokens(&a.text) + a.calls.iter().map(|c| 12 + estimate_tokens(&c.args)).sum::<usize>(),
         Msg::Tool { content, .. } => estimate_tokens(content),
     }

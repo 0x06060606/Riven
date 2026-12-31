@@ -1135,3 +1135,67 @@ async fn the_model_knows_its_engines_and_they_can_read_what_is_open() {
     assert_eq!(results[3], "pseudocode of pe-arm64.dll");
     assert_eq!(results[4], "outside the root", "only what is open is shared");
 }
+
+fn picture(w: u32, h: u32) -> String {
+    home();
+    riven::picture::keep(image::RgbImage::from_fn(w, h, |x, y| image::Rgb([x as u8, y as u8, (x * y) as u8])).into()).unwrap()
+}
+
+#[tokio::test]
+async fn images_reach_the_model_and_survive_a_session() {
+    let (small, large) = (picture(20, 10), picture(5000, 1000));
+    assert!(small.ends_with(" 20x10]") && large.ends_with(" 2048x410]"), "{small} {large}");
+    let m = mock(vec![text("I see."), text("Still there.")]).await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    let ask = format!("unique 5e1d: compare {small} with {large} please");
+    r.turn(&ask, || Decision::No).await;
+    r.turn("and now?", || Decision::No).await;
+    let seen = m.seen.lock().unwrap();
+    for v in seen.iter() {
+        let c = v["messages"][1]["content"].as_array().expect("a list of parts");
+        let kinds: Vec<&str> = c.iter().map(|p| p["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["text", "image_url", "text", "image_url", "text"]);
+        assert!(c[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,iVBOR"));
+        assert_eq!(c[4]["text"], " please");
+    }
+    assert_eq!(seen[1]["messages"][3]["content"], "and now?", "plain messages stay plain");
+    let s = riven::session::list().into_iter().find(|s| s.title.contains("5e1d")).unwrap();
+    assert_eq!(s.title, "unique 5e1d: compare [image 20x10] with [image 2048x410] please");
+    let (_, msgs) = riven::session::load(&s.id).unwrap();
+    assert!(matches!(&msgs[0], Msg::User { text } if *text == ask), "the session holds the marker, not the image");
+}
+
+#[tokio::test]
+async fn images_use_the_format_of_the_responses_api() {
+    let done = json!({"type": "response.completed", "response": {"usage": {"input_tokens": 5, "output_tokens": 5}}});
+    let m = mock(vec![Step::Sse(vec![json!({"type": "response.output_text.delta", "delta": "ok"}), done])]).await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Responses).await;
+    r.turn(&format!("{} what?", picture(8, 8)), || Decision::No).await;
+    let seen = m.seen.lock().unwrap();
+    let c = &seen[0]["input"][0]["content"];
+    assert_eq!(
+        (c[0]["type"].as_str(), c[1]["type"].as_str(), c[2]["text"].as_str()),
+        (Some("input_text"), Some("input_image"), Some(" what?"))
+    );
+    assert!(c[1]["image_url"].as_str().unwrap().starts_with("data:image/png"));
+}
+
+#[tokio::test]
+async fn a_model_without_sight_goes_on_without_the_image() {
+    let m = mock(vec![
+        Step::Http(400, json!({"error": {"message": "unknown variant `image_url`, expected `text`"}})),
+        text("I cannot see it."),
+        text("Sure."),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    let ev = r.turn(&format!("look: {}", picture(9, 9)), || Decision::No).await;
+    assert_eq!((error(&ev), said(&ev).as_str()), (None, "I cannot see it."));
+    assert!(ev.iter().any(|e| matches!(e, Event::Notice(n) if n.contains("without the images"))));
+    // The image is still in the history, and must not make every message fail.
+    assert_eq!(said(&r.turn("go on", || Decision::No).await), "Sure.");
+    let seen = m.seen.lock().unwrap();
+    for v in &seen[1..] {
+        assert!(v["messages"][1]["content"].as_str().unwrap().contains("cannot see images"));
+    }
+}

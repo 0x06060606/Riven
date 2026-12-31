@@ -2,11 +2,11 @@
 
 use super::*;
 
-pub fn body(model: &str, req: &Request, origin: &str, stream_options: bool) -> Value {
+pub fn body(model: &str, req: &Request, origin: &str, stream_options: bool, sees: bool) -> Value {
     let mut msgs = vec![json!({"role": "system", "content": req.system})];
     for m in req.msgs {
         msgs.push(match m {
-            Msg::User { text } => json!({"role": "user", "content": text}),
+            Msg::User { text } => json!({"role": "user", "content": content(text, sees)}),
             Msg::Tool { id, content, .. } => json!({"role": "tool", "tool_call_id": id, "content": content}),
             Msg::Assistant(a) => {
                 let same = a.origin == origin;
@@ -52,6 +52,19 @@ pub fn body(model: &str, req: &Request, origin: &str, stream_options: bool) -> V
             .collect();
     }
     b
+}
+
+/// Plain text stays a string, because not every server takes a list.
+fn content(text: &str, sees: bool) -> Value {
+    if !sees {
+        return json!(picture::left_out(text));
+    }
+    let Some(parts) = picture::parts(text) else { return json!(text) };
+    let part = |p: &picture::Part| match p {
+        picture::Part::Text(t) => json!({"type": "text", "text": t}),
+        picture::Part::Image(url) => json!({"type": "image_url", "image_url": {"url": url}}),
+    };
+    parts.iter().map(part).collect()
 }
 
 #[derive(Default)]
@@ -366,8 +379,8 @@ mod tests {
         r.msg.origin = "here".into();
         let msgs = [Msg::Assistant(r.msg)];
         let req = Request { system: "s", msgs: &msgs, tools: &[] };
-        assert_eq!(body("m", &req, "here", true)["messages"][1]["reasoning_content"], "hm");
-        assert!(body("m", &req, "elsewhere", true)["messages"][1].get("reasoning_content").is_none());
+        assert_eq!(body("m", &req, "here", true, true)["messages"][1]["reasoning_content"], "hm");
+        assert!(body("m", &req, "elsewhere", true, true)["messages"][1].get("reasoning_content").is_none());
     }
 
     #[test]
