@@ -92,7 +92,7 @@ struct Sweep {
 
 fn extents(img: &Image) -> (u64, u64) {
     let lo = img.sections.iter().map(|s| s.va).min().unwrap_or(0);
-    let hi = img.sections.iter().map(|s| s.va.saturating_add(s.vsize)).max().unwrap_or(0);
+    let hi = img.sections.iter().filter_map(|s| s.va.checked_add(s.vsize)).max().unwrap_or(0);
     (lo, hi)
 }
 
@@ -116,7 +116,7 @@ impl Got {
         Some(Got {
             base: plt.va,
             lo: got.va.min(plt.va),
-            hi: plt.va.saturating_add(plt.vsize).max(got.va.saturating_add(got.vsize)),
+            hi: plt.va.checked_add(plt.vsize).unwrap_or(plt.va).max(got.va.checked_add(got.vsize).unwrap_or(got.va)),
         })
     }
 
@@ -141,7 +141,7 @@ fn sweep_x86(img: &Image, start: u64, code: &[u8], (lo, hi): (u64, u64), got: Op
     let bits = img.arch.bits();
     let mut dec = Decoder::with_ip(bits, code, start, DecoderOptions::NONE);
     let mut ins = Instruction::default();
-    let end = start + code.len() as u64;
+    let Some(end) = start.checked_add(code.len() as u64) else { return Sweep::default() };
     let in_image = |v: u64| v >= lo && v < hi;
     // Below 64 KiB an absolute value is far more likely a size than a pointer.
     // Relative ones are exact, and libraries often start at address 0.
@@ -151,7 +151,7 @@ fn sweep_x86(img: &Image, start: u64, code: &[u8], (lo, hi): (u64, u64), got: Op
         dec.decode_out(&mut ins);
         if ins.code() == Code::INVALID {
             let _ = dec.set_position(pos + 1);
-            dec.set_ip(start + pos as u64 + 1);
+            dec.set_ip(start.checked_add(pos as u64).and_then(|p| p.checked_add(1)).unwrap_or(start));
             continue;
         }
         out.count += 1;
@@ -228,7 +228,7 @@ fn sweep_arm64(start: u64, code: &[u8], (lo, hi): (u64, u64)) -> Sweep {
     let sx = |v: u32, bits: u32| ((v << (32 - bits)) as i32 >> (32 - bits)) as i64;
     for (i, w) in code.as_chunks::<4>().0.iter().enumerate() {
         let w = u32::from_le_bytes(*w);
-        let pc = start + i as u64 * 4;
+        let Some(pc) = (i as u64).checked_mul(4).and_then(|o| start.checked_add(o)) else { break };
         out.count += 1;
         let (rd, rn) = ((w & 31) as usize, (w >> 5 & 31) as usize);
         let mut push = |to: u64, kind: XKind| {
@@ -293,8 +293,8 @@ fn sweep_arm64(start: u64, code: &[u8], (lo, hi): (u64, u64)) -> Sweep {
 
 /// Cut a section at known function starts so the pieces can run in parallel.
 fn chunks<'a>(img: &'a Image, s: &Section, seeds: &[u64]) -> Vec<(u64, &'a [u8])> {
-    let d = &img.data[s.off..s.off + s.fsize];
-    let end = s.va + s.fsize as u64;
+    let Some(d) = s.file_bytes(&img.data) else { return Vec::new() };
+    let Some(end) = s.va.checked_add(s.fsize as u64) else { return Vec::new() };
     let i = seeds.partition_point(|a| *a <= s.va);
     let mut out = Vec::new();
     let mut at = s.va;
@@ -320,7 +320,9 @@ pub fn analyze(img: &Image) -> Analysis {
 fn split_strings(img: &Image, v: Vec<Str>, to: &[Xref]) -> Vec<Str> {
     v.into_par_iter()
         .flat_map_iter(|s| {
-            let end = s.va + s.len as u64;
+            let Some(end) = s.va.checked_add(s.len as u64) else {
+                return vec![];
+            };
             let terminated = img.bytes(end, 1).is_some_and(|b| b[0] == 0);
             let mut cuts = vec![s.va];
             if !s.wide && s.len > 8 {
@@ -460,21 +462,21 @@ fn sweep(img: &Image, a: &mut Analysis) {
         .symbols
         .iter()
         .filter(|s| s.is_func && s.size > 0)
-        .map(|s| (s.addr, s.addr + s.size))
+        .filter_map(|s| s.addr.checked_add(s.size).map(|end| (s.addr, end)))
         .chain(spans.iter().copied())
         .collect();
     a.functions = starts
         .par_iter()
         .enumerate()
         .map(|(i, addr)| {
-            let sec_end = img.section_at(*addr).map_or(*addr, |s| s.va + s.fsize as u64);
+            let sec_end = img.section_at(*addr).and_then(|s| s.va.checked_add(s.fsize as u64)).unwrap_or(*addr);
             let limit = starts.get(i + 1).copied().unwrap_or(u64::MAX).min(sec_end);
-            let mut end = known.get(addr).copied().unwrap_or(limit).min(limit).max(addr + 1);
+            let mut end = known.get(addr).copied().unwrap_or(limit).min(limit).max(addr.saturating_add(1));
             if !known.contains_key(addr)
                 && let Some(b) = img.bytes(*addr, (end - addr) as usize)
             {
                 let keep = if img.arch == Arch::Arm64 { 4 } else { 1 };
-                end = (end - padding(img.arch, b) as u64).max(addr + keep);
+                end = (end - padding(img.arch, b) as u64).max(addr.saturating_add(keep));
             }
             Function { addr: *addr, end }
         })
@@ -552,11 +554,12 @@ fn stub(img: &Image, at: u64) -> Option<u64> {
 fn prologues(img: &Image) -> Vec<u64> {
     let mut out = Vec::new();
     for s in img.sections.iter().filter(|s| s.x) {
-        let d = &img.data[s.off..s.off + s.fsize];
+        let Some(d) = s.file_bytes(&img.data) else { continue };
         for pat in [&b"\x55\x8b\xec"[..], b"\x55\x89\xe5", b"\x55\x48\x89\xe5", b"\x8b\xff\x55\x8b\xec", b"\xf3\x0f\x1e\xfa"] {
             for i in memchr::memmem::find_iter(d, pat) {
-                if i == 0 || (matches!(d[i - 1], 0xcc | 0x90 | 0xc3 | 0) && (s.va + i as u64).is_multiple_of(16)) {
-                    out.push(s.va + i as u64);
+                let Some(at) = s.va.checked_add(i as u64) else { continue };
+                if i == 0 || (matches!(d[i - 1], 0xcc | 0x90 | 0xc3 | 0) && at.is_multiple_of(16)) {
+                    out.push(at);
                 }
             }
         }
@@ -582,19 +585,17 @@ fn data_pointers(img: &Image, (lo, hi): (u64, u64)) -> Vec<Xref> {
         })
         .flat_map_iter(|s| {
             let skip = (s.va as usize).wrapping_neg() % step;
-            let d = &img.data[s.off + skip.min(s.fsize)..s.off + s.fsize];
-            let va = s.va + skip as u64;
+            let full = s.file_bytes(&img.data).unwrap_or(&[]);
+            let d = full.get(skip.min(full.len())..).unwrap_or(&[]);
+            let va = s.va.checked_add(skip as u64).unwrap_or(s.va);
             d.chunks_exact(step).enumerate().filter_map(move |(i, w)| {
                 let v = if step == 8 {
                     u64::from_le_bytes(w.try_into().unwrap())
                 } else {
                     u32::from_le_bytes(w.try_into().unwrap()) as u64
                 };
-                (v >= lo && v < hi && img.section_at(v).is_some()).then_some(Xref {
-                    to: v,
-                    from: va + (i * step) as u64,
-                    kind: XKind::Ptr,
-                })
+                let from = va.checked_add((i * step) as u64)?;
+                (v >= lo && v < hi && img.section_at(v).is_some()).then_some(Xref { to: v, from, kind: XKind::Ptr })
             })
         })
         .collect();
@@ -611,7 +612,7 @@ fn find_strings(img: &Image) -> Vec<Str> {
         .sections
         .par_iter()
         .flat_map_iter(|s| {
-            let d = &img.data[s.off..s.off + s.fsize];
+            let d = s.file_bytes(&img.data).unwrap_or(&[]);
             let mut out = Vec::new();
             let mut i = 0;
             while i < d.len() {
@@ -624,17 +625,18 @@ fn find_strings(img: &Image) -> Vec<Str> {
                     i += 1;
                 }
                 let (n, nul) = (i - st, d.get(i) == Some(&0));
+                let Some(va) = s.va.checked_add(st as u64) else { break };
                 // Machine code is full of short printable runs.
                 let ok = if s.x { n >= 6 && nul } else { n >= 5 || (n >= 4 && nul) };
                 if ok {
-                    out.push(Str { va: s.va + st as u64, len: n as u32, wide: false });
+                    out.push(Str { va, len: n as u32, wide: false });
                 } else if n == 1 && nul {
                     let mut j = st;
                     while j + 1 < d.len() && printable(d[j]) && d[j + 1] == 0 {
                         j += 2;
                     }
                     if j - st >= if s.x { 12 } else { 8 } {
-                        out.push(Str { va: s.va + st as u64, len: (j - st) as u32, wide: true });
+                        out.push(Str { va, len: (j - st) as u32, wide: true });
                         i = j;
                     }
                 }
