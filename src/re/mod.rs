@@ -215,7 +215,7 @@ impl Binary {
     /// `CreateFileW` finds the code that calls it either way.
     pub fn refs(&self, va: u64) -> Vec<Xref> {
         let width = self.string_at(va).filter(|s| s.va == va).map_or(1, |s| s.len.max(1) as u64);
-        let mut v = self.xrefs_to(va, va + width).to_vec();
+        let mut v = self.xrefs_to(va, va.saturating_add(width)).to_vec();
         let name = self.img.imports.iter().find(|i| i.slot == va).map(|i| i.name.as_str());
         if let Some(name) = name.or(self.an.thunks.get(&va).map(String::as_str)) {
             for (at, _) in self.an.thunks.iter().filter(|t| t.1 == name && *t.0 != va) {
@@ -292,7 +292,7 @@ impl Binary {
 
     pub fn string_at(&self, va: u64) -> Option<Str> {
         let i = self.an.strings.partition_point(|s| s.va <= va);
-        self.an.strings[..i].last().copied().filter(|s| va < s.va + s.len as u64)
+        self.an.strings[..i].last().copied().filter(|s| s.va.checked_add(s.len as u64).is_some_and(|end| va < end))
     }
 
     pub fn text(&self, s: Str) -> String {

@@ -65,11 +65,43 @@ pub struct Section {
 
 impl Section {
     pub fn contains(&self, va: u64) -> bool {
-        va >= self.va && va - self.va < self.vsize.max(self.fsize as u64)
+        va.checked_sub(self.va).is_some_and(|d| d < self.vsize.max(self.fsize as u64))
     }
     pub fn perms(&self) -> String {
         [(self.r, 'r'), (self.w, 'w'), (self.x, 'x')].iter().map(|(on, c)| if *on { *c } else { '-' }).collect()
     }
+
+    /// Exclusive end of the mapped range, or None if `va + vsize` wraps.
+    pub fn va_end(&self) -> Option<u64> {
+        self.va.checked_add(self.vsize)
+    }
+
+    /// File-backed bytes of this section. None if `off + fsize` wraps or the
+    /// range is not inside `data`.
+    pub fn file_bytes<'a>(&self, data: &'a [u8]) -> Option<&'a [u8]> {
+        data.get(self.off..self.off.checked_add(self.fsize)?)
+    }
+}
+
+/// `base + i * stride`, or None if that overflows.
+fn slot(base: usize, i: usize, stride: usize) -> Option<usize> {
+    i.checked_mul(stride)?.checked_add(base)
+}
+
+fn slot64(base: u64, i: u64, stride: u64) -> Option<u64> {
+    i.checked_mul(stride)?.checked_add(base)
+}
+
+/// Mapped size that still fits after `va`. A crafted header can claim a range
+/// that wraps the address space; walking that panics on `va + vsize` in debug.
+fn fit_vsize(va: u64, size: u64) -> u64 {
+    va.checked_add(size).map_or(u64::MAX - va, |_| size)
+}
+
+/// File range that stays inside `len` without wrapping.
+fn fit_file(off: usize, size: usize, len: usize) -> (usize, usize) {
+    let off = off.min(len);
+    (off, size.min(len - off))
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +199,15 @@ impl<'a> Rd<'a> {
         let s = self.d.get(o..)?;
         let n = s.iter().take(4096).position(|b| *b == 0)?;
         Some(String::from_utf8_lossy(&s[..n]).into_owned())
+    }
+
+    /// File-backed span of a table that claims `size` bytes at `off`, cut at
+    /// EOF. Section sizes in a crafted file can be anything; walking them as
+    /// claimed would not finish.
+    fn span(&self, off: u64, size: u64) -> Option<(usize, usize)> {
+        let off = usize::try_from(off).ok().filter(|o| *o < self.d.len())?;
+        let size = usize::try_from(size).unwrap_or(usize::MAX).min(self.d.len() - off);
+        Some((off, size))
     }
 }
 
@@ -280,7 +321,7 @@ impl Image {
             });
         }
         let d = &img.data;
-        img.sections.par_iter_mut().for_each(|s| s.entropy = entropy(&d[s.off..s.off + s.fsize]));
+        img.sections.par_iter_mut().for_each(|s| s.entropy = s.file_bytes(d).map(entropy).unwrap_or(0.0));
         Ok(img)
     }
 
@@ -312,8 +353,9 @@ impl Image {
         let mut section_base: HashMap<usize, u64> = HashMap::new();
         for s in f.sections() {
             let (off, fsize) = s.file_range().unwrap_or((0, 0));
-            let off = (off as usize).min(data.len());
-            let fsize = (fsize as usize).min(data.len() - off);
+            let off = usize::try_from(off).unwrap_or(data.len()).min(data.len());
+            let fsize = usize::try_from(fsize).unwrap_or(usize::MAX);
+            let (off, fsize) = fit_file(off, fsize, data.len());
             let (r, w, x) = match s.flags() {
                 SectionFlags::Coff { characteristics: c, .. } => {
                     let c = c.0;
@@ -333,9 +375,9 @@ impl Image {
             };
             let va = if relocatable {
                 let align = s.align().max(16);
-                next = next.div_ceil(align) * align;
+                next = next.div_ceil(align).saturating_mul(align);
                 let v = next;
-                next += s.size().max(1);
+                next = next.saturating_add(s.size().max(1));
                 section_base.insert(s.index().0, v);
                 v
             } else {
@@ -349,7 +391,8 @@ impl Image {
             }
             // On disk a PE section is padded; only the mapped part has addresses.
             let vsize = if self.format == Format::Pe && !relocatable { s.size().max(1) } else { s.size() };
-            let fsize = if vsize > 0 { fsize.min(vsize as usize) } else { fsize };
+            let vsize = fit_vsize(va, vsize);
+            let fsize = if vsize > 0 { fsize.min(usize::try_from(vsize).unwrap_or(usize::MAX)) } else { fsize };
             self.sections.push(Section { name, va, vsize, off, fsize, r, w, x, entropy: 0.0 });
         }
         self.sections.sort_by_key(|s| s.va);
@@ -426,19 +469,20 @@ impl Image {
 
     fn read_pe(&mut self, rd: Rd) {
         let Some(pe) = rd.u32(0x3c).map(|v| v as usize) else { return };
-        let opt = pe + 24;
+        let Some(opt) = pe.checked_add(24) else { return };
         let plus = rd.u16(opt) == Some(0x20b);
-        let chars = rd.u16(pe + 22).unwrap_or(0);
-        let dllchars = rd.u16(opt + 70).unwrap_or(0);
-        let subsystem = rd.u16(opt + 68).unwrap_or(0);
-        let ndirs = rd.u32(opt + if plus { 108 } else { 92 }).unwrap_or(0) as usize;
-        let dirs = opt + if plus { 112 } else { 96 };
+        let chars = pe.checked_add(22).and_then(|o| rd.u16(o)).unwrap_or(0);
+        let dllchars = opt.checked_add(70).and_then(|o| rd.u16(o)).unwrap_or(0);
+        let subsystem = opt.checked_add(68).and_then(|o| rd.u16(o)).unwrap_or(0);
+        let ndirs = opt.checked_add(if plus { 108 } else { 92 }).and_then(|o| rd.u32(o)).unwrap_or(0) as usize;
+        let Some(dirs) = opt.checked_add(if plus { 112 } else { 96 }) else { return };
         let dir = |i: usize| -> Option<(u32, u32)> {
             if i >= ndirs {
                 return None;
             }
-            let rva = rd.u32(dirs + i * 8)?;
-            (rva != 0).then_some((rva, rd.u32(dirs + i * 8 + 4)?))
+            let e = slot(dirs, i, 8)?;
+            let rva = rd.u32(e)?;
+            (rva != 0).then_some((rva, rd.u32(e.checked_add(4)?)?))
         };
         let what = if chars & 0x2000 != 0 {
             "DLL"
@@ -470,13 +514,13 @@ impl Image {
         let mut room = Room(self.room.0);
         let mut walk = |lib: String, ilt: u64, iat: u64| {
             for i in 0..20_000u64 {
-                let Some(o) = off(ilt + i * ptr) else { break };
+                let Some(o) = slot64(ilt, i, ptr as u64).and_then(off) else { break };
                 let v = if plus { rd.u64(o) } else { rd.u32(o).map(u64::from) };
                 let Some(v) = v.filter(|v| *v != 0) else { break };
                 let name = if v & ordinal_bit != 0 {
                     format!("{}#{}", lib.trim_end_matches(".dll"), v & 0xffff)
                 } else {
-                    match off(v & 0x7fff_ffff).and_then(|o| rd.cstr(o + 2)) {
+                    match off(v & 0x7fff_ffff).and_then(|o| o.checked_add(2).and_then(|n| rd.cstr(n))) {
                         Some(n) if !n.is_empty() => n,
                         _ => break,
                     }
@@ -484,13 +528,18 @@ impl Image {
                 if !room.take(lib.len() + name.len()) {
                     break;
                 }
-                imports.push(Import { lib: lib.clone(), name, raw: String::new(), slot: base.wrapping_add(iat + i * ptr) });
+                let slot = slot64(iat, i, ptr as u64).map_or(0, |a| base.wrapping_add(a));
+                imports.push(Import { lib: lib.clone(), name, raw: String::new(), slot });
             }
         };
         if let Some((rva, _)) = dir(1) {
             for i in 0..4096u64 {
-                let Some(o) = off(rva as u64 + i * 20) else { break };
-                let (Some(ilt), Some(nm), Some(iat)) = (rd.u32(o), rd.u32(o + 12), rd.u32(o + 16)) else { break };
+                let Some(o) = slot64(rva as u64, i, 20).and_then(off) else { break };
+                let (Some(ilt), Some(nm), Some(iat)) =
+                    (rd.u32(o), o.checked_add(12).and_then(|p| rd.u32(p)), o.checked_add(16).and_then(|p| rd.u32(p)))
+                else {
+                    break;
+                };
                 if nm == 0 || iat == 0 {
                     break;
                 }
@@ -501,9 +550,13 @@ impl Image {
         }
         if let Some((rva, _)) = dir(13) {
             for i in 0..4096u64 {
-                let Some(o) = off(rva as u64 + i * 32) else { break };
-                let (Some(attr), Some(nm), Some(iat), Some(int)) = (rd.u32(o), rd.u32(o + 4), rd.u32(o + 12), rd.u32(o + 16))
-                else {
+                let Some(o) = slot64(rva as u64, i, 32).and_then(off) else { break };
+                let (Some(attr), Some(nm), Some(iat), Some(int)) = (
+                    rd.u32(o),
+                    o.checked_add(4).and_then(|p| rd.u32(p)),
+                    o.checked_add(12).and_then(|p| rd.u32(p)),
+                    o.checked_add(16).and_then(|p| rd.u32(p)),
+                ) else {
                     break;
                 };
                 if nm == 0 || attr & 1 == 0 {
@@ -522,7 +575,9 @@ impl Image {
             match self.arch {
                 Arch::X64 => {
                     for i in 0..(size as usize / 12) {
-                        let (Some(s), Some(e), Some(u)) = (rd.u32(o + i * 12), rd.u32(o + i * 12 + 4), rd.u32(o + i * 12 + 8))
+                        let Some(e) = slot(o, i, 12) else { break };
+                        let (Some(s), Some(end), Some(u)) =
+                            (rd.u32(e), e.checked_add(4).and_then(|p| rd.u32(p)), e.checked_add(8).and_then(|p| rd.u32(p)))
                         else {
                             break;
                         };
@@ -532,13 +587,17 @@ impl Image {
                         // Chained entries describe a fragment, not a new function.
                         let flags = off(u as u64 & !1).and_then(|o| rd.d.get(o)).map_or(0, |b| b >> 3);
                         if u & 1 == 0 && flags & 4 == 0 {
-                            unwind.push((base + s as u64, base + e as u64));
+                            let (Some(lo), Some(hi)) = (base.checked_add(s as u64), base.checked_add(end as u64)) else {
+                                continue;
+                            };
+                            unwind.push((lo, hi));
                         }
                     }
                 }
                 Arch::Arm64 => {
                     for i in 0..(size as usize / 8) {
-                        let (Some(s), Some(u)) = (rd.u32(o + i * 8), rd.u32(o + i * 8 + 4)) else { break };
+                        let Some(e) = slot(o, i, 8) else { break };
+                        let (Some(s), Some(u)) = (rd.u32(e), e.checked_add(4).and_then(|p| rd.u32(p))) else { break };
                         if s == 0 {
                             break;
                         }
@@ -547,7 +606,10 @@ impl Image {
                         } else {
                             off(u as u64).and_then(|o| rd.u32(o)).unwrap_or(0) & 0x3ffff
                         };
-                        unwind.push((base + s as u64, base + s as u64 + words as u64 * 4));
+                        let Some(lo) = base.checked_add(s as u64) else { continue };
+                        let Some(span) = (words as u64).checked_mul(4) else { continue };
+                        let Some(hi) = lo.checked_add(span) else { continue };
+                        unwind.push((lo, hi));
                     }
                 }
                 _ => {}
@@ -559,23 +621,30 @@ impl Image {
             && let Some(o) = off(rva as u64)
         {
             for i in 0..(size as usize / 28).min(64) {
-                let e = o + i * 28;
-                reproducible |= rd.u32(e + 12) == Some(16);
-                if rd.u32(e + 12) == Some(2)
-                    && let Some(raw) = rd.u32(e + 24)
-                    && rd.d.get(raw as usize..raw as usize + 4) == Some(b"RSDS")
+                let Some(e) = slot(o, i, 28) else { break };
+                reproducible |= e.checked_add(12).and_then(|p| rd.u32(p)) == Some(16);
+                if e.checked_add(12).and_then(|p| rd.u32(p)) == Some(2)
+                    && let Some(raw) = e.checked_add(24).and_then(|p| rd.u32(p))
+                    && let Some(raw) = usize::try_from(raw).ok()
+                    && raw.checked_add(4).and_then(|n| rd.d.get(raw..n)) == Some(b"RSDS")
                 {
-                    pdb = rd.cstr(raw as usize + 24);
+                    pdb = raw.checked_add(24).and_then(|n| rd.cstr(n));
                 }
             }
         }
-        if let Some(ts) = rd.u32(pe + 8) {
+        if let Some(ts) = pe.checked_add(8).and_then(|o| rd.u32(o)) {
             let what = if reproducible { "a build hash, not a date".into() } else { utc(ts as i64) };
             self.facts.push(("timestamp".into(), format!("{ts:#010x} ({what})")));
         }
-        let table = opt + rd.u16(pe + 20).unwrap_or(0) as usize;
-        let end = (0..rd.u16(pe + 6).unwrap_or(0) as usize)
-            .filter_map(|i| Some(rd.u32(table + i * 40 + 20)? as usize + rd.u32(table + i * 40 + 16)? as usize))
+        let table = opt.checked_add(pe.checked_add(20).and_then(|o| rd.u16(o)).unwrap_or(0) as usize).unwrap_or(opt);
+        let nsec = pe.checked_add(6).and_then(|o| rd.u16(o)).unwrap_or(0) as usize;
+        let end = (0..nsec)
+            .filter_map(|i| {
+                let e = slot(table, i, 40)?;
+                let raw = e.checked_add(20).and_then(|p| rd.u32(p))? as usize;
+                let sz = e.checked_add(16).and_then(|p| rd.u32(p))? as usize;
+                raw.checked_add(sz)
+            })
             .max()
             .unwrap_or(0);
         let cert = dir(4).map_or(0, |d| d.1 as usize);
@@ -603,25 +672,28 @@ impl Image {
         };
         let (mut nx, mut relro, mut interp, mut eh_hdr) = (false, false, None, None);
         let mut loads = Vec::new();
+        let u32_at = |p: usize, d: usize| p.checked_add(d).and_then(|o| rd.u32(o));
+        let u64_at = |p: usize, d: usize| p.checked_add(d).and_then(|o| rd.u64(o));
         for i in 0..phn.unwrap_or(0) as usize {
-            let p = phoff.saturating_add(i * phsz.unwrap_or(0) as usize);
+            let Some(p) = slot(phoff, i, phsz.unwrap_or(0) as usize) else { break };
             let Some(ty) = rd.u32(p) else { break };
             let (flags, off, va, fsz, msz) = if is64 {
-                (rd.u32(p + 4), rd.u64(p + 8), rd.u64(p + 16), rd.u64(p + 32), rd.u64(p + 40))
+                (u32_at(p, 4), u64_at(p, 8), u64_at(p, 16), u64_at(p, 32), u64_at(p, 40))
             } else {
                 (
-                    rd.u32(p + 24),
-                    rd.u32(p + 4).map(u64::from),
-                    rd.u32(p + 8).map(u64::from),
-                    rd.u32(p + 16).map(u64::from),
-                    rd.u32(p + 20).map(u64::from),
+                    u32_at(p, 24),
+                    u32_at(p, 4).map(u64::from),
+                    u32_at(p, 8).map(u64::from),
+                    u32_at(p, 16).map(u64::from),
+                    u32_at(p, 20).map(u64::from),
                 )
             };
             let (Some(flags), Some(off), Some(va), Some(fsz), Some(msz)) = (flags, off, va, fsz, msz) else { break };
+            let file_off = usize::try_from(off).unwrap_or(usize::MAX);
             match ty {
-                1 => loads.push((flags, off as usize, va, fsz as usize, msz)),
-                3 => interp = rd.cstr(off as usize),
-                0x6474_e550 => eh_hdr = Some((off as usize, va)),
+                1 => loads.push((flags, file_off, va, usize::try_from(fsz).unwrap_or(usize::MAX), msz)),
+                3 => interp = rd.cstr(file_off),
+                0x6474_e550 => eh_hdr = Some((file_off, va)),
                 0x6474_e551 => nx = flags & 1 == 0,
                 0x6474_e552 => relro = true,
                 _ => {}
@@ -631,13 +703,13 @@ impl Image {
         if !self.sections.iter().any(|s| s.x) {
             self.sections.clear();
             for (i, (fl, off, va, fsz, msz)) in loads.iter().enumerate() {
-                let off = (*off).min(rd.d.len());
+                let (off, fsize) = fit_file(*off, *fsz, rd.d.len());
                 self.sections.push(Section {
                     name: format!("LOAD{i}"),
                     va: *va,
-                    vsize: *msz,
+                    vsize: fit_vsize(*va, *msz),
                     off,
-                    fsize: (*fsz).min(rd.d.len() - off),
+                    fsize,
                     r: fl & 4 != 0,
                     w: fl & 2 != 0,
                     x: fl & 1 != 0,
@@ -700,15 +772,26 @@ impl Image {
         }
         if let Some(d) = f.section_by_name(".dynamic")
             && let Some((off, size)) = d.file_range()
+            && let Some((off, size)) = rd.span(off, size)
             && let Some(so) = f.section_by_name(".dynstr").and_then(|s| s.file_range())
         {
             let step = if is64 { 16 } else { 8 };
-            for i in 0..(size as usize / step) {
-                let o = off as usize + i * step;
-                let (t, v) =
-                    if is64 { (rd.u64(o), rd.u64(o + 8)) } else { (rd.u32(o).map(u64::from), rd.u32(o + 4).map(u64::from)) };
+            for i in 0..(size / step) {
+                let Some(o) = slot(off, i, step) else { break };
+                let (t, v) = if is64 {
+                    (rd.u64(o), o.checked_add(8).and_then(|p| rd.u64(p)))
+                } else {
+                    (rd.u32(o).map(u64::from), o.checked_add(4).and_then(|p| rd.u32(p)).map(u64::from))
+                };
                 match (t, v) {
-                    (Some(1), Some(v)) => self.libs.extend(rd.cstr(so.0 as usize + v as usize)),
+                    (Some(1), Some(v)) => {
+                        let Some(at) =
+                            usize::try_from(so.0).ok().and_then(|b| usize::try_from(v).ok().and_then(|v| b.checked_add(v)))
+                        else {
+                            continue;
+                        };
+                        self.libs.extend(rd.cstr(at));
+                    }
                     (Some(0), _) | (None, _) => break,
                     _ => {}
                 }
@@ -735,12 +818,13 @@ impl Image {
     /// `DF_1_PIE` tells a static PIE from a shared library.
     fn dynamic_pie(&self, f: &object::File, rd: Rd) -> bool {
         let Some((off, size)) = f.section_by_name(".dynamic").and_then(|d| d.file_range()) else { return false };
-        (0..size as usize / 8).any(|i| {
-            let o = off as usize + i * 8;
+        let Some((off, size)) = rd.span(off, size) else { return false };
+        (0..size / 8).any(|i| {
+            let Some(o) = slot(off, i, 8) else { return false };
             if f.is_64() {
-                rd.u64(o) == Some(0x6fff_fffb) && rd.u64(o + 8).unwrap_or(0) & 0x0800_0000 != 0
+                rd.u64(o) == Some(0x6fff_fffb) && o.checked_add(8).and_then(|p| rd.u64(p)).unwrap_or(0) & 0x0800_0000 != 0
             } else {
-                rd.u32(o) == Some(0x6fff_fffb) && rd.u32(o + 4).unwrap_or(0) & 0x0800_0000 != 0
+                rd.u32(o) == Some(0x6fff_fffb) && o.checked_add(4).and_then(|p| rd.u32(p)).unwrap_or(0) & 0x0800_0000 != 0
             }
         })
     }
@@ -761,11 +845,13 @@ impl Image {
             let va = match s.section_index().and_then(|i| bases.get(&i.0)) {
                 Some(b) => {
                     let sec = s.section_index().and_then(|i| f.section_by_index(i).ok());
-                    b + s.address().wrapping_sub(sec.map_or(0, |x| x.address()))
+                    let Some(va) = b.checked_add(s.address().wrapping_sub(sec.map_or(0, |x| x.address()))) else { continue };
+                    va
                 }
                 None if s.is_undefined() && !name.is_empty() => {
                     let v = next;
-                    next += 16;
+                    let Some(n) = next.checked_add(16) else { continue };
+                    next = n;
                     self.imports.push(Import { lib: "extern".into(), name: name.clone(), raw: String::new(), slot: v });
                     v
                 }
@@ -785,8 +871,8 @@ impl Image {
                     object::RelocationTarget::Section(i) => bases.get(&i.0).copied(),
                     _ => None,
                 };
-                let at = (off + o) as usize;
-                let (Some(t), Some(field)) = (target, out.get_mut(at..at + 4)) else { continue };
+                let Some(at) = off.checked_add(o).and_then(|n| usize::try_from(n).ok()) else { continue };
+                let (Some(t), Some(field)) = (target, at.checked_add(4).and_then(|n| out.get_mut(at..n))) else { continue };
                 let field: &mut [u8; 4] = field.try_into().unwrap();
                 let old = u32::from_le_bytes(*field);
                 let addend = if r.has_implicit_addend() { old as i32 as i64 } else { r.addend() };
@@ -801,7 +887,7 @@ impl Image {
                     (K::Absolute, 32, _) => *field = ((t as i64 + addend) as u32).to_le_bytes(),
                     (K::Absolute, 64, _) => {
                         let v = (t as i64 + addend) as u64;
-                        if let Some(q) = out.get_mut(at..at + 8) {
+                        if let Some(q) = at.checked_add(8).and_then(|n| out.get_mut(at..n)) {
                             q.copy_from_slice(&v.to_le_bytes());
                         }
                     }
@@ -854,45 +940,55 @@ impl Image {
         let mut segments = Vec::new();
         let mut rebase = None;
         for _ in 0..ncmds.min(4096) {
-            let (Some(cmd), Some(size)) = (rd.u32(o), rd.u32(o + 4)) else { break };
+            let (Some(cmd), Some(size)) = (rd.u32(o), o.checked_add(4).and_then(|p| rd.u32(p))) else { break };
             if size < 8 {
                 break;
             }
-            let u = |i: usize| rd.u32(o + i).unwrap_or(0) as usize;
+            let u = |i: usize| o.checked_add(i).and_then(|p| rd.u32(p)).unwrap_or(0) as usize;
             match cmd & 0x7fff_ffff {
                 0x02 => symtab = Some((u(8), u(12), u(16))),
                 0x0b => indirect = Some((u(56), u(60))),
-                0x0c | 0x18 | 0x1f => self.libs.extend(rd.cstr(o + u(8))),
+                0x0c | 0x18 | 0x1f => self.libs.extend(o.checked_add(u(8)).and_then(|p| rd.cstr(p))),
                 0x1d => signed = true,
                 0x22 => rebase = Some((u(8), u(12))),
-                0x28 => main = rd.u64(o + 8),
+                0x28 => main = o.checked_add(8).and_then(|p| rd.u64(p)),
                 0x26 => starts = Some((u(8), u(12))),
                 0x1b => {
-                    let id: String = rd.d.get(o + 8..o + 24).unwrap_or(&[]).iter().map(|b| format!("{b:02x}")).collect();
+                    let id: String = o
+                        .checked_add(8)
+                        .and_then(|a| a.checked_add(16).and_then(|b| rd.d.get(a..b)))
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
                     self.facts.push(("uuid".into(), id));
                 }
                 0x19 if is64 => {
-                    segments.push(rd.u64(o + 24).unwrap_or(0));
-                    if self.base == 0 && rd.d.get(o + 8..o + 14) == Some(b"__TEXT") {
-                        self.base = rd.u64(o + 24).unwrap_or(0);
+                    segments.push(o.checked_add(24).and_then(|p| rd.u64(p)).unwrap_or(0));
+                    if self.base == 0
+                        && o.checked_add(8).and_then(|a| a.checked_add(6).and_then(|b| rd.d.get(a..b))) == Some(b"__TEXT")
+                    {
+                        self.base = o.checked_add(24).and_then(|p| rd.u64(p)).unwrap_or(0);
                     }
                     for i in 0..u(64).min(256) {
-                        let s = o + 72 + i * 80;
+                        let Some(s) = o.checked_add(72).and_then(|b| slot(b, i, 80)) else { break };
                         ptr_sections.push((
-                            rd.u32(s + 64).unwrap_or(0) & 0xff,
-                            rd.u64(s + 32).unwrap_or(0),
-                            rd.u64(s + 40).unwrap_or(0),
-                            rd.u32(s + 68).unwrap_or(0) as usize,
-                            rd.u32(s + 72).unwrap_or(0) as u64,
+                            s.checked_add(64).and_then(|p| rd.u32(p)).unwrap_or(0) & 0xff,
+                            s.checked_add(32).and_then(|p| rd.u64(p)).unwrap_or(0),
+                            s.checked_add(40).and_then(|p| rd.u64(p)).unwrap_or(0),
+                            s.checked_add(68).and_then(|p| rd.u32(p)).unwrap_or(0) as usize,
+                            s.checked_add(72).and_then(|p| rd.u32(p)).unwrap_or(0) as u64,
                         ));
                     }
                 }
                 _ => {}
             }
-            o += size as usize;
+            // A cmdsize that wraps `o` would walk the file forever.
+            let Some(next) = o.checked_add(size as usize).filter(|n| *n > o) else { break };
+            o = next;
         }
         // LC_MAIN holds an offset from the start of __TEXT.
-        self.entry = main.map(|m| self.base + m).or(self.entry);
+        self.entry = main.and_then(|m| self.base.checked_add(m)).or(self.entry);
         if let (Some((symoff, nsyms, stroff)), Some((ioff, icount))) = (symtab, indirect) {
             for (ty, va, size, first, stub) in ptr_sections {
                 // 6/7: symbol pointers, 8: stubs.
@@ -902,20 +998,26 @@ impl Image {
                     _ => continue,
                 };
                 for i in 0..(size / step) as usize {
-                    if first + i >= icount {
+                    let Some(idx) = first.checked_add(i) else { break };
+                    if idx >= icount {
                         break;
                     }
-                    let Some(ix) = rd.u32(ioff + (first + i) * 4).map(|v| v as usize) else { break };
+                    let Some(ix) = slot(ioff, idx, 4).and_then(|p| rd.u32(p)).map(|v| v as usize) else { break };
                     if ix >= nsyms {
                         continue; // INDIRECT_SYMBOL_LOCAL / ABS
                     }
-                    let n = symoff + ix * 16;
-                    let Some(name) = rd.u32(n).and_then(|x| rd.cstr(stroff + x as usize)) else { continue };
+                    let Some(n) = slot(symoff, ix, 16) else { continue };
+                    let Some(name) = rd
+                        .u32(n)
+                        .and_then(|x| usize::try_from(x).ok().and_then(|x| stroff.checked_add(x)).and_then(|p| rd.cstr(p)))
+                    else {
+                        continue;
+                    };
                     if !self.room.take(name.len()) {
                         break;
                     }
                     let name = name.strip_prefix('_').unwrap_or(&name).to_string();
-                    let at = va + i as u64 * step;
+                    let Some(at) = slot64(va, i as u64, step) else { break };
                     if ty == 8 {
                         self.stubs.push((at, name));
                     } else {
@@ -927,7 +1029,7 @@ impl Image {
             }
         }
         if let Some((off, size)) = rebase {
-            let table = rd.d.get(off..off.saturating_add(size).min(rd.d.len())).unwrap_or(&[]);
+            let table = off.checked_add(size).and_then(|end| rd.d.get(off..end.min(rd.d.len()))).unwrap_or(&[]);
             for at in rebased(table, &segments, rd.d.len() / 8) {
                 if let Some(v) = self.va_to_off_in(rd.d.len(), at).and_then(|o| rd.u64(o)) {
                     self.relative.push((at, v));
@@ -936,7 +1038,7 @@ impl Image {
         }
         if let Some((off, size)) = starts {
             let (mut addr, mut i) = (self.base, off);
-            let end = (off + size).min(rd.d.len());
+            let end = off.checked_add(size).map_or(rd.d.len(), |n| n.min(rd.d.len()));
             while i < end {
                 let (mut v, mut shift) = (0u64, 0);
                 while i < end {
@@ -951,7 +1053,8 @@ impl Image {
                 if v == 0 {
                     break;
                 }
-                addr += v;
+                let Some(next) = addr.checked_add(v) else { break };
+                addr = next;
                 self.unwind.push((addr, 0));
             }
         }
@@ -971,8 +1074,8 @@ impl Image {
 
     fn va_to_off_in(&self, len: usize, va: u64) -> Option<usize> {
         let s = self.section_at(va)?;
-        let d = (va - s.va) as usize;
-        (d < s.fsize).then(|| s.off + d).filter(|o| *o < len)
+        let d = usize::try_from(va - s.va).ok()?;
+        (d < s.fsize).then(|| s.off.checked_add(d)).flatten().filter(|o| *o < len)
     }
 
     pub fn va_to_off(&self, va: u64) -> Option<usize> {
@@ -980,17 +1083,19 @@ impl Image {
     }
 
     pub fn off_to_va(&self, off: usize) -> Option<u64> {
-        self.sections.iter().find(|s| off >= s.off && off - s.off < s.fsize).map(|s| s.va + (off - s.off) as u64)
+        self.sections.iter().find(|s| off >= s.off && off - s.off < s.fsize).and_then(|s| s.va.checked_add((off - s.off) as u64))
     }
 
     /// File-backed bytes at `va`, cut at the end of the section.
     pub fn bytes(&self, va: u64, len: usize) -> Option<&[u8]> {
         let s = self.section_at(va)?;
-        let d = (va - s.va) as usize;
+        let d = usize::try_from(va - s.va).ok()?;
         if d >= s.fsize {
             return None;
         }
-        self.data.get(s.off + d..s.off + s.fsize.min(d.saturating_add(len)))
+        let start = s.off.checked_add(d)?;
+        let end = s.off.checked_add(s.fsize.min(d.saturating_add(len)))?;
+        self.data.get(start..end)
     }
 
     pub fn ptr(&self, va: u64) -> Option<u64> {
@@ -1064,20 +1169,22 @@ fn rebased(table: &[u8], segments: &[u64], max: usize) -> Vec<u64> {
 
 /// The binary search table in `.eh_frame_hdr`, with lengths from each FDE.
 fn eh_frame_hdr(rd: Rd, off: usize, va: u64) -> Option<Vec<(u64, u64)>> {
-    let h = rd.d.get(off..off + 4)?;
+    let h = rd.d.get(off..off.checked_add(4)?)?;
     // Only the encoding every mainstream linker emits: datarel sdata4.
     if h[0] != 1 || h[2] != 0x03 || h[3] != 0x3b {
         return None;
     }
-    let n = rd.u32(off + 8)? as usize;
+    let n = off.checked_add(8).and_then(|p| rd.u32(p))? as usize;
     let mut out = Vec::with_capacity(n.min(1 << 20));
     for i in 0..n.min(1 << 22) {
-        let e = off + 12 + i * 8;
+        let e = off.checked_add(12).and_then(|b| slot(b, i, 8))?;
         let start = va.wrapping_add(rd.u32(e)? as i32 as i64 as u64);
-        let fde = rd.u32(e + 4)? as i32 as i64;
+        let fde = e.checked_add(4).and_then(|p| rd.u32(p))? as i32 as i64;
         // FDE: length, cie pointer, pc begin (pcrel sdata4), pc range.
-        let len = rd.u32((off as i64 + fde) as usize + 12).unwrap_or(0) as u64;
-        out.push((start, if len > 0 && len < 1 << 28 { start + len } else { 0 }));
+        let fde_at = (off as u64).checked_add_signed(fde)?.checked_add(12)?;
+        let len = usize::try_from(fde_at).ok().and_then(|p| rd.u32(p)).unwrap_or(0) as u64;
+        let end = if len > 0 && len < 1 << 28 { start.checked_add(len).unwrap_or(0) } else { 0 };
+        out.push((start, end));
     }
     Some(out)
 }
@@ -1094,8 +1201,9 @@ fn pick_fat_slice(d: &[u8]) -> Option<(std::ops::Range<usize>, String)> {
     }
     let mut slices = Vec::new();
     for i in 0..n {
-        let e = 8 + i * 20;
-        let (cpu, off, size) = (rd.u32(e)?, rd.u32(e + 8)? as usize, rd.u32(e + 12)? as usize);
+        let e = slot(8, i, 20)?;
+        let (cpu, off, size) =
+            (rd.u32(e)?, e.checked_add(8).and_then(|p| rd.u32(p))? as usize, e.checked_add(12).and_then(|p| rd.u32(p))? as usize);
         if off.checked_add(size)? <= d.len() {
             let (name, rank) = match cpu {
                 0x0100_000c => ("arm64", 0),
@@ -1109,7 +1217,7 @@ fn pick_fat_slice(d: &[u8]) -> Option<(std::ops::Range<usize>, String)> {
     slices.sort();
     let names: Vec<_> = slices.iter().map(|s| s.1).collect();
     let (_, name, off, size) = *slices.first()?;
-    Some((off..off + size, format!("{} slices ({}); analysing {name} at file offset {off:#x}", n, names.join(", "))))
+    Some((off..off.checked_add(size)?, format!("{} slices ({}); analysing {name} at file offset {off:#x}", n, names.join(", "))))
 }
 
 /// Name a file that is not a native image, so the agent can pick another engine.
@@ -1246,8 +1354,119 @@ mod tests {
                     x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     d.push((x >> 24) as u8);
                 }
-                Image::from_bytes("t".into(), d).unwrap();
+                let img = Image::from_bytes("t".into(), d).unwrap();
+                let b = crate::re::Binary::build(img, Default::default(), std::time::Instant::now());
+                let va = b.img.entry.unwrap_or(b.img.base);
+                let _ = b.disasm(va, 256, 32);
             }
         }
+    }
+
+    #[test]
+    fn a_huge_dynamic_section_does_not_hang() {
+        let mut d = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/samples/elf-arm64.so")).unwrap();
+        let shoff = u64::from_le_bytes(d[40..48].try_into().unwrap()) as usize;
+        let shentsize = u16::from_le_bytes(d[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(d[60..62].try_into().unwrap()) as usize;
+        let mut found = false;
+        for i in 0..shnum {
+            let e = shoff + i * shentsize;
+            let sh_type = u32::from_le_bytes(d[e + 4..e + 8].try_into().unwrap());
+            if sh_type == 6 {
+                // SHT_DYNAMIC. Claim a size that would take minutes to walk.
+                d[e + 32..e + 40].copy_from_slice(&u64::MAX.to_le_bytes());
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "sample has no .dynamic");
+        let t = std::time::Instant::now();
+        let img = Image::from_bytes("t".into(), d).unwrap();
+        assert!(t.elapsed().as_secs() < 2, "from_bytes took {:?}", t.elapsed());
+        assert!(img.kind.contains("ELF"));
+        let b = crate::re::Binary::build(img, Default::default(), t);
+        let _ = b.disasm(b.img.entry.unwrap_or(b.img.base), 256, 32);
+        assert!(t.elapsed().as_secs() < 2, "analyse took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn file_bytes_rejects_wrapping_range() {
+        let s = Section {
+            name: "x".into(),
+            va: 0,
+            vsize: 1,
+            off: usize::MAX - 4,
+            fsize: 16,
+            r: true,
+            w: false,
+            x: false,
+            entropy: 0.0,
+        };
+        assert!(s.file_bytes(&[0; 32]).is_none());
+        assert!(s.va_end() == Some(1));
+        let wrap = Section { va: u64::MAX - 8, vsize: 32, ..s };
+        assert!(wrap.va_end().is_none());
+    }
+
+    #[test]
+    fn overflowing_section_va_does_not_panic() {
+        let mut img = Image::from_bytes(
+            "t".into(),
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/samples/elf-x64.so")).unwrap(),
+        )
+        .unwrap();
+        for s in &mut img.sections {
+            s.va = u64::MAX - 16;
+            s.vsize = 64;
+        }
+        let t = std::time::Instant::now();
+        let b = crate::re::Binary::build(img, Default::default(), t);
+        let _ = b.disasm(u64::MAX - 16, 32, 8);
+        assert!(t.elapsed().as_secs() < 2);
+    }
+
+    #[test]
+    fn macho_huge_cmdsize_does_not_hang() {
+        let mut d = vec![0u8; 80];
+        d[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        d[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+        d[12..16].copy_from_slice(&6u32.to_le_bytes());
+        d[16..20].copy_from_slice(&8u32.to_le_bytes()); // ncmds
+        d[20..24].copy_from_slice(&48u32.to_le_bytes());
+        d[32..36].copy_from_slice(&1u32.to_le_bytes());
+        d[36..40].copy_from_slice(&u32::MAX.to_le_bytes()); // cmdsize would wrap `o`
+        let t = std::time::Instant::now();
+        let img = Image::from_bytes("t".into(), d).unwrap();
+        let _ = crate::re::Binary::build(img, Default::default(), t);
+        assert!(t.elapsed().as_secs() < 2, "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn elf_mapped_size_is_clamped_to_the_address_space() {
+        let mut d = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/samples/elf-arm64.so")).unwrap();
+        let shoff = u64::from_le_bytes(d[40..48].try_into().unwrap()) as usize;
+        let shentsize = u16::from_le_bytes(d[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(d[60..62].try_into().unwrap()) as usize;
+        let mut found = false;
+        for i in 0..shnum {
+            let e = shoff + i * shentsize;
+            let sh_flags = u64::from_le_bytes(d[e + 8..e + 16].try_into().unwrap());
+            if sh_flags & 2 == 0 {
+                continue;
+            }
+            d[e + 16..e + 24].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+            d[e + 32..e + 40].copy_from_slice(&64u64.to_le_bytes());
+            found = true;
+            break;
+        }
+        assert!(found);
+        let img = Image::from_bytes("t".into(), d).unwrap();
+        for s in &img.sections {
+            assert!(s.va.checked_add(s.vsize).is_some(), "{} va={:#x} vsize={:#x}", s.name, s.va, s.vsize);
+        }
+        let t = std::time::Instant::now();
+        let b = crate::re::Binary::build(img, Default::default(), t);
+        let _ = b.disasm(b.img.entry.unwrap_or(b.img.base), 64, 16);
+        assert!(t.elapsed().as_secs() < 2);
     }
 }

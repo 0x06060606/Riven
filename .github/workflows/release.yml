@@ -1,8 +1,14 @@
-# Pushing a tag such as v0.2.0 tests, builds and publishes that version.
+# After CI succeeds on a push to main, this builds every platform and
+# publishes a v<Cargo.toml version>-build.<n> release of that exact commit.
+# Pushing a tag such as v0.2.0 still tests, builds and publishes that version.
 # Started by hand, it does everything except publish, as a rehearsal.
 name: Release
 
 on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   push:
     tags: ["v*"]
   workflow_dispatch:
@@ -10,37 +16,83 @@ on:
 permissions:
   contents: read
 
+# One release at a time so two pushes cannot clash on tags or "latest".
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   version:
+    # workflow_run also fires for failed CI, cancelled runs, and a green pull
+    # request whose head branch is named main. Only a successful push of this
+    # repository's main branch may publish.
+    if: |
+      github.event_name != 'workflow_run' ||
+      (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       version: ${{ steps.read.outputs.version }}
+      sha: ${{ steps.read.outputs.sha }}
+      short_sha: ${{ steps.read.outputs.short_sha }}
+      tag: ${{ steps.read.outputs.tag }}
+      auto: ${{ steps.read.outputs.auto }}
     steps:
+      # workflow_run's github.sha is the tip of the default branch, which may
+      # already have moved. Build the commit CI actually tested.
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
       - id: read
-        name: Read the version, which the tag has to match
+        name: Read the version, which a version tag has to match
+        env:
+          AUTO: ${{ github.event_name == 'workflow_run' }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
+          sha=$(git rev-parse HEAD)
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          test -n "$sha"
           test -n "$version"
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+          if [ "$AUTO" != true ] && [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "::error::The tag is $GITHUB_REF_NAME but Cargo.toml says $version"
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "sha=$sha"
+            echo "short_sha=${sha:0:7}"
+            echo "version=$version"
+            if [ "$AUTO" = true ]; then
+              echo "auto=true"
+              echo "tag=v${version}-build.${RUN_NUMBER}"
+            else
+              echo "auto=false"
+              echo "tag=${GITHUB_REF_NAME}"
+            fi
+          } >> "$GITHUB_OUTPUT"
 
   check:
     needs: version
+    if: github.event_name != 'workflow_run'
     uses: ./.github/workflows/ci.yml
 
   build:
     needs: [version, check]
+    # check is skipped when CI has already passed (workflow_run). always() is
+    # required so that skip does not skip the build; version still has to have
+    # succeeded, and a failed tag/manual CI must not ship.
+    if: |
+      always() &&
+      !cancelled() &&
+      needs.version.result == 'success' &&
+      (needs.check.result == 'success' || (needs.check.result == 'skipped' && github.event_name == 'workflow_run'))
     strategy:
       matrix:
         include:
@@ -63,6 +115,8 @@ jobs:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
       - run: rustup toolchain install stable --profile minimal --target "$TARGET"
       - run: rustup default stable
       - run: cargo build --release --locked --target "$TARGET"
@@ -91,8 +145,8 @@ jobs:
           compression-level: 0
 
   publish:
-    if: github.ref_type == 'tag'
-    needs: build
+    if: github.event_name == 'workflow_run' || github.ref_type == 'tag'
+    needs: [version, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -106,10 +160,36 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+          SHA: ${{ needs.version.outputs.sha }}
+          SHORT_SHA: ${{ needs.version.outputs.short_sha }}
+          AUTO: ${{ needs.version.outputs.auto }}
         run: |
           cd files
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
-          # v1.0.0-beta.1 and the like are marked as pre-releases.
-          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes $pre -- *
+          if [ "$AUTO" = true ]; then
+            latest=--latest
+            # A slower CI of an older commit must not steal "latest" from a
+            # newer build that already published.
+            if latest_tag=$(gh api "repos/${GH_REPO}/releases/latest" --jq .tag_name); then
+              latest_sha=$(gh api "repos/${GH_REPO}/commits/${latest_tag}" --jq .sha)
+              if [ -n "$latest_sha" ] && [ "$latest_sha" != "$SHA" ]; then
+                status=$(gh api "repos/${GH_REPO}/compare/${SHA}...${latest_sha}" --jq .status)
+                if [ "$status" = ahead ]; then
+                  latest=--latest=false
+                fi
+              fi
+            fi
+            notes=()
+            if prev=$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty') && [ -n "$prev" ]; then
+              notes=(--notes-start-tag "$prev")
+            fi
+            # Build tags contain a hyphen; --prerelease=false keeps them full
+            # releases so /releases/latest (and the README link) resolve here.
+            gh release create "$TAG" --target "$SHA" --title "$TAG ($SHORT_SHA)" --generate-notes --prerelease=false "$latest" "${notes[@]}" -- *
+          else
+            # v1.0.0-beta.1 and the like are marked as pre-releases.
+            case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes $pre -- *
+          fi

@@ -21,20 +21,32 @@ env:
 
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pin Linux to 22.04 so clippy matches the glibc 2.35 release builders.
+        os: [windows-latest, ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustup default stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
+      # rustfmt is the same on every OS; run it once, on Linux.
+      - if: runner.os == 'Linux'
+        run: cargo fmt --check
+      # bash so `-D warnings` is not eaten by PowerShell on Windows.
       - run: cargo clippy --locked --all-targets -- -D warnings
+        shell: bash
 
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # ubuntu-22.04 matches release.yml (glibc 2.35), not ubuntu-latest
+        # (currently 26.04). ubuntu-22.04-arm covers Linux arm64.
+        os: [windows-latest, ubuntu-22.04, ubuntu-22.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
