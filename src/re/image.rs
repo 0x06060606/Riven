@@ -168,6 +168,15 @@ impl<'a> Rd<'a> {
         let n = s.iter().take(4096).position(|b| *b == 0)?;
         Some(String::from_utf8_lossy(&s[..n]).into_owned())
     }
+
+    /// File-backed span of a table that claims `size` bytes at `off`, cut at
+    /// EOF. Section sizes in a crafted file can be anything; walking them as
+    /// claimed would not finish.
+    fn span(&self, off: u64, size: u64) -> Option<(usize, usize)> {
+        let off = usize::try_from(off).ok().filter(|o| *o < self.d.len())?;
+        let size = usize::try_from(size).unwrap_or(usize::MAX).min(self.d.len() - off);
+        Some((off, size))
+    }
 }
 
 pub fn entropy(d: &[u8]) -> f32 {
@@ -349,6 +358,7 @@ impl Image {
             }
             // On disk a PE section is padded; only the mapped part has addresses.
             let vsize = if self.format == Format::Pe && !relocatable { s.size().max(1) } else { s.size() };
+            let vsize = vsize.min(u64::MAX - va);
             let fsize = if vsize > 0 { fsize.min(vsize as usize) } else { fsize };
             self.sections.push(Section { name, va, vsize, off, fsize, r, w, x, entropy: 0.0 });
         }
@@ -635,7 +645,7 @@ impl Image {
                 self.sections.push(Section {
                     name: format!("LOAD{i}"),
                     va: *va,
-                    vsize: *msz,
+                    vsize: (*msz).min(u64::MAX - *va),
                     off,
                     fsize: (*fsz).min(rd.d.len() - off),
                     r: fl & 4 != 0,
@@ -700,11 +710,12 @@ impl Image {
         }
         if let Some(d) = f.section_by_name(".dynamic")
             && let Some((off, size)) = d.file_range()
+            && let Some((off, size)) = rd.span(off, size)
             && let Some(so) = f.section_by_name(".dynstr").and_then(|s| s.file_range())
         {
             let step = if is64 { 16 } else { 8 };
-            for i in 0..(size as usize / step) {
-                let o = off as usize + i * step;
+            for i in 0..(size / step) {
+                let o = off + i * step;
                 let (t, v) =
                     if is64 { (rd.u64(o), rd.u64(o + 8)) } else { (rd.u32(o).map(u64::from), rd.u32(o + 4).map(u64::from)) };
                 match (t, v) {
@@ -735,8 +746,9 @@ impl Image {
     /// `DF_1_PIE` tells a static PIE from a shared library.
     fn dynamic_pie(&self, f: &object::File, rd: Rd) -> bool {
         let Some((off, size)) = f.section_by_name(".dynamic").and_then(|d| d.file_range()) else { return false };
-        (0..size as usize / 8).any(|i| {
-            let o = off as usize + i * 8;
+        let Some((off, size)) = rd.span(off, size) else { return false };
+        (0..size / 8).any(|i| {
+            let o = off + i * 8;
             if f.is_64() {
                 rd.u64(o) == Some(0x6fff_fffb) && rd.u64(o + 8).unwrap_or(0) & 0x0800_0000 != 0
             } else {
@@ -1246,8 +1258,38 @@ mod tests {
                     x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     d.push((x >> 24) as u8);
                 }
-                Image::from_bytes("t".into(), d).unwrap();
+                let img = Image::from_bytes("t".into(), d).unwrap();
+                let b = crate::re::Binary::build(img, Default::default(), std::time::Instant::now());
+                let va = b.img.entry.unwrap_or(b.img.base);
+                let _ = b.disasm(va, 256, 32);
             }
         }
+    }
+
+    #[test]
+    fn a_huge_dynamic_section_does_not_hang() {
+        let mut d = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/samples/elf-arm64.so")).unwrap();
+        let shoff = u64::from_le_bytes(d[40..48].try_into().unwrap()) as usize;
+        let shentsize = u16::from_le_bytes(d[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(d[60..62].try_into().unwrap()) as usize;
+        let mut found = false;
+        for i in 0..shnum {
+            let e = shoff + i * shentsize;
+            let sh_type = u32::from_le_bytes(d[e + 4..e + 8].try_into().unwrap());
+            if sh_type == 6 {
+                // SHT_DYNAMIC. Claim a size that would take minutes to walk.
+                d[e + 32..e + 40].copy_from_slice(&u64::MAX.to_le_bytes());
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "sample has no .dynamic");
+        let t = std::time::Instant::now();
+        let img = Image::from_bytes("t".into(), d).unwrap();
+        assert!(t.elapsed().as_secs() < 2, "from_bytes took {:?}", t.elapsed());
+        assert!(img.kind.contains("ELF"));
+        let b = crate::re::Binary::build(img, Default::default(), t);
+        let _ = b.disasm(b.img.entry.unwrap_or(b.img.base), 256, 32);
+        assert!(t.elapsed().as_secs() < 2, "analyse took {:?}", t.elapsed());
     }
 }

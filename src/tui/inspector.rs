@@ -765,7 +765,7 @@ fn heat(v: f32, t: &Theme) -> Style {
 }
 
 fn addr_width(b: &Binary) -> usize {
-    let hi = b.img.sections.iter().map(|s| s.va + s.vsize).max().unwrap_or(0);
+    let hi = b.img.sections.iter().map(|s| s.va.saturating_add(s.vsize)).max().unwrap_or(0);
     format!("{hi:#x}").len()
 }
 
