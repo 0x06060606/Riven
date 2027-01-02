@@ -218,6 +218,19 @@ async fn the_files_view_switches_between_binaries_and_code() {
 }
 
 #[tokio::test]
+async fn a_budget_is_set_and_shown() {
+    let mut a = app().await;
+    a.command("budget", "");
+    a.command("budget", "2M");
+    a.command("budget", "plenty");
+    a.command("budget", "");
+    let s = frame(&mut a, 160, 40);
+    assert!(s.contains("no budget is set") && s.contains("0 of 2.0M new tokens used"), "{s}");
+    a.command("budget", "off");
+    assert!(frame(&mut a, 160, 40).contains("no budget any more"));
+}
+
+#[tokio::test]
 async fn goals_are_set_shown_and_cleared() {
     let mut a = app().await;
     a.command("goal", "");

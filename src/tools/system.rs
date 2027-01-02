@@ -31,7 +31,7 @@ pub async fn run(cwd: &Path, name: &str, args: &Value, cancel: &CancellationToke
     match name {
         "run_command" => {
             let secs = a.num("timeout", 120).clamp(1, 1800) as u64;
-            command(cwd, &a.str("command")?, Duration::from_secs(secs), cancel).await
+            command(cwd, &a.str("command")?, Duration::from_secs(secs), &[], cancel).await
         }
         _ => bail!("there is no tool named `{name}`"),
     }
@@ -69,7 +69,13 @@ impl Kept {
     }
 }
 
-async fn command(cwd: &Path, cmd: &str, limit: Duration, cancel: &CancellationToken) -> Result<Output> {
+pub async fn command(
+    cwd: &Path,
+    cmd: &str,
+    limit: Duration,
+    env: &[(&str, &Path)],
+    cancel: &CancellationToken,
+) -> Result<Output> {
     let mut c = if cfg!(windows) {
         let mut c = tokio::process::Command::new("powershell.exe");
         // Without the first, PowerShell writes its output in the legacy code page.
@@ -82,6 +88,7 @@ async fn command(cwd: &Path, cmd: &str, limit: Duration, cancel: &CancellationTo
         c.args(["-c", cmd]);
         c
     };
+    c.envs(env.iter().copied());
     c.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(unix)]
     c.process_group(0);
@@ -173,7 +180,7 @@ mod tests {
     use super::*;
 
     async fn go(cmd: &str, secs: u64) -> Output {
-        command(&std::env::temp_dir(), cmd, Duration::from_secs(secs), &CancellationToken::new()).await.unwrap()
+        command(&std::env::temp_dir(), cmd, Duration::from_secs(secs), &[], &CancellationToken::new()).await.unwrap()
     }
 
     #[tokio::test]

@@ -28,6 +28,8 @@ pub struct Meta {
     #[serde(default)]
     pub goal: Option<crate::goal::Goal>,
     #[serde(default)]
+    pub budget: Option<crate::budget::Budget>,
+    #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub usage: Usage,

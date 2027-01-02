@@ -52,7 +52,9 @@ pub enum Ui {
 
 pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("goal", "[objective | pause | resume | clear]", "Set an objective and work until it is met"),
+    ("budget", "[2M | $5 | off]", "Limit what this conversation may use, swarms included"),
     ("swarm", "<task>", "Divide a large job between several agents that work at the same time"),
+    ("debug", "<task | stop>", "Run a program under the debugger to find something out, or let go of it"),
     ("computer", "<task>", "Let Riven see the screen and use mouse and keyboard for a task"),
     ("image", "[path]", "Add an image from the clipboard or a file to your message"),
     ("open", "<path>", "Open a binary, or a folder of them"),
@@ -70,7 +72,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("goto", "<address or name>", "Show a place in the inspector"),
     ("engines", "[restart]", "Show connected engines, or start the failed ones again"),
     ("theme", "[name]", "Change colours"),
-    ("export", "[path]", "Save the conversation and findings as Markdown"),
+    ("export", "[ida | ghidra | path]", "Save names and structs for another tool, or the conversation as Markdown"),
     ("panel", "", "Show or hide the inspector"),
     ("help", "", "Show keys and commands"),
     ("quit", "", "Leave Riven"),
@@ -841,6 +843,25 @@ impl App {
                 }
             }
             "goal" => self.goal(args),
+            "debug" if args == "stop" => match crate::debug::held() {
+                Some(p) => {
+                    crate::debug::finish();
+                    self.say(format!("the debugger let go of {p}"));
+                }
+                None => self.toast("nothing is being debugged"),
+            },
+            "debug" if !crate::debug::supported() => self.toast("the debugger works only on 64-bit Windows so far"),
+            "debug" if !self.cfg.debugger => self.toast("this is off: debugger is false in config.toml"),
+            "debug" if args.is_empty() => self.input.set("/debug "),
+            "debug" if self.client.is_none() => {
+                self.input.set(format!("/debug {args}"));
+                self.toast("choose a model first");
+                if self.provider.is_some() { self.pick_model() } else { self.pick_provider() }
+            }
+            "debug" => {
+                self.send(format!("Use the debugger for this; you may run the program: {args}"));
+                self.remember();
+            }
             "computer" if !crate::computer::supported() => self.toast("using the computer works only on Windows so far"),
             "computer" if !self.cfg.computer => self.toast("this is off: computer is false in config.toml"),
             "computer" if args.is_empty() => self.input.set("/computer "),
@@ -858,6 +879,25 @@ impl App {
                 let v = self.paths(args).into_iter().map(|p| self.cwd.join(p)).collect();
                 self.attach(v);
             }
+            "budget" => match args {
+                "" => {
+                    let b = self.shared.budget.lock().unwrap().as_ref().map(|b| b.show());
+                    self.say(
+                        b.unwrap_or_else(|| "no budget is set; /budget 2M allows two million new tokens from now on".into()),
+                    );
+                }
+                "off" | "none" => {
+                    *self.shared.budget.lock().unwrap() = None;
+                    self.say("no budget any more");
+                }
+                s => match crate::budget::Budget::parse(s) {
+                    Ok(b) => {
+                        self.say(format!("budget: {}. Input that the provider had cached does not count", b.show()));
+                        *self.shared.budget.lock().unwrap() = Some(b);
+                    }
+                    Err(e) => self.toast(e.to_string()),
+                },
+            },
             "swarm" if self.cfg.swarm_workers == 0 => self.toast("swarms are off: swarm_workers is 0 in config.toml"),
             "swarm" if args.is_empty() => self.input.set("/swarm "),
             "swarm" if self.client.is_none() => {
@@ -966,6 +1006,15 @@ impl App {
                     self.picker = Some(Picker::new("Theme", items.collect()));
                 }
             },
+            "export" if crate::re::export::Tool::parse(args).is_some() => {
+                let (Some(to), Some(b)) = (crate::re::export::Tool::parse(args), self.bin()) else {
+                    return self.toast("no target is open");
+                };
+                match crate::re::export::save(&b, to, &self.cwd) {
+                    Ok(p) => self.say(format!("saved {}\n{}", p.display(), to.how())),
+                    Err(e) => self.toast(format!("{e:#}")),
+                }
+            }
             "export" => self.export(args),
             "panel" => self.panel = !self.panel,
             "help" => {

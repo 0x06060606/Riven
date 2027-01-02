@@ -292,6 +292,8 @@ impl Board<'_> {
                 let name = self.running.lock().unwrap().remove(&(i, id)).unwrap_or_default();
                 (self.emit)(Event::Worked { name, out });
             }
+            // That concerns everyone.
+            Event::Notice(n) if n.starts_with("budget: ") => (self.emit)(Event::Notice(n)),
             Event::Notice(n) => self.set(i, Status::Working, n),
             Event::Approve { name, what, scope, reply, .. } => {
                 let who = Some(self.workers.lock().unwrap()[i].name.clone());

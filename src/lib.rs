@@ -1,8 +1,10 @@
 //! Riven: an AI harness for reverse engineering.
 
 pub mod agent;
+pub mod budget;
 pub mod computer;
 pub mod config;
+pub mod debug;
 pub mod goal;
 pub mod llm;
 pub mod mcp;

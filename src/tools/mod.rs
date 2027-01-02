@@ -2,7 +2,10 @@
 
 pub mod code;
 pub mod native;
+pub mod proof;
 pub mod system;
+pub mod types;
+pub mod versions;
 
 use crate::llm::ToolDef;
 use crate::mcp::Hub;
@@ -114,6 +117,9 @@ impl Tools {
         let mut v = native::defs();
         v.extend(code::defs());
         v.extend(system::defs());
+        if proof::emulator(self).is_some() {
+            v.push(proof::definition());
+        }
         v.extend(self.mcp.defs());
         v
     }
@@ -123,6 +129,12 @@ impl Tools {
         let act = |what: String| Risk::Act { scope: format!("{name}: {what}"), what, edit: false };
         match name {
             crate::computer::TOOL => crate::computer::risk(args),
+            crate::debug::TOOL => crate::debug::risk(&self.ws, args),
+            // The same as running the command, so the same consent covers it.
+            proof::TOOL => match a.opt("command") {
+                Some(c) => Risk::Act { scope: format!("run_command: {c}"), what: c, edit: false },
+                None => Risk::Safe,
+            },
             "run_command" => act(a.opt("command").unwrap_or_default()),
             "read_file" | "list_dir" => match a.opt("path").map(|p| self.ws.resolve(&p)) {
                 Some(p) if !self.ws.may_read(&p) => read_risk(&[p], name == "list_dir"),
@@ -177,7 +189,20 @@ impl Tools {
     }
 
     /// Run one call. Never fails: problems are reported to the model as text.
-    pub async fn run(&self, name: &str, args: Value, cancel: &CancellationToken) -> Output {
+    pub async fn run(&self, name: &str, mut args: Value, cancel: &CancellationToken) -> Output {
+        // Where it can be proven, it has to be.
+        let claimed = name == "mark_rewritten" && args["status"] == "verified" && proof::emulator(self).is_some();
+        if claimed {
+            args["status"] = "written".into();
+        }
+        let mut o = self.run_as_is(name, args, cancel).await;
+        if claimed && o.ok {
+            o.text.push_str("\n[not `verified` yet: check_rewrite compares it with the original and sets that]");
+        }
+        o
+    }
+
+    async fn run_as_is(&self, name: &str, args: Value, cancel: &CancellationToken) -> Output {
         let r = if native::has(name) || code::has(name) {
             let wants_code = name == "function";
             let (ws, tool) = (self.ws.clone(), name.to_string());
@@ -186,7 +211,17 @@ impl Tools {
                 if native::has(&tool) { native::run(&ws, &tool, &args) } else { code::run(&ws, &tool, &args) }
             });
             // What writes something is quick, and has to report what it did.
-            let writes = code::is_edit(name) || matches!(name, "annotate" | "record_finding" | "mark_rewritten" | "patch_bytes");
+            let writes = code::is_edit(name)
+                || matches!(
+                    name,
+                    "annotate"
+                        | "record_finding"
+                        | "mark_rewritten"
+                        | "patch_bytes"
+                        | "carry_notes"
+                        | "define_struct"
+                        | "use_struct"
+                );
             let r = tokio::select! {
                 biased;
                 r = &mut job => r.unwrap_or_else(|e| Err(anyhow!("internal error: {}", panic_text(e)))),
@@ -195,6 +230,8 @@ impl Tools {
             r.map(|o| if wants_code { self.offer_pseudocode(o) } else { o })
         } else if system::has(name) {
             system::run(&self.ws.project(), name, &args, cancel).await
+        } else if name == proof::TOOL {
+            proof::run(self, &args, cancel).await
         } else if self.mcp.has(name) {
             let (hub, ws, tool) = (self.mcp.clone(), self.ws.clone(), name.to_string());
             // Copying a large file takes a moment.

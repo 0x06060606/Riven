@@ -88,6 +88,7 @@ pub async fn run(cfg: Config, o: Options) -> Result<()> {
     let r = events(&mut app, &mut rx).await;
     drop(screen);
     app.remember();
+    crate::debug::finish();
     let _ = tokio::time::timeout(Duration::from_secs(1), hub.stop()).await;
     if let Some(id) = app.session_id() {
         println!("Continue this session with: riven --resume {id}");

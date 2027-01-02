@@ -9,6 +9,16 @@
 extern int puts(const char *);
 extern int host_value;
 
+#ifdef V2
+// An update: a new function in front moves everything behind it.
+API KEEP int sample_added(const int *v, int n) {
+    int sum = 7;
+    for (int i = 0; i < n; i++)
+        sum = sum * 3 ^ v[i];
+    return sum;
+}
+#endif
+
 // Uses the TEA constant, loops, and is called from two places.
 static KEEP unsigned mix(unsigned v, unsigned rounds) {
     unsigned sum = 0;
@@ -20,7 +30,13 @@ static KEEP unsigned mix(unsigned v, unsigned rounds) {
 }
 
 API KEEP int sample_check(const char *key) {
+#ifdef V2
+    unsigned h = 5;
+    if (!key)
+        return -1;
+#else
     unsigned h = 0;
+#endif
     while (*key)
         h = h * 31 + (unsigned char)*key++;
     if (mix(h, 32) == 0x12345678u) {

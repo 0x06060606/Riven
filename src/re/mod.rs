@@ -2,8 +2,11 @@
 
 pub mod analysis;
 pub mod disasm;
+pub mod export;
 pub mod image;
 pub mod notes;
+pub mod prints;
+pub mod types;
 
 use analysis::{Analysis, Function, Signal, Str, XKind, Xref};
 use anyhow::{Result, bail};
@@ -32,8 +35,17 @@ impl Binary {
     pub fn open(path: &Path) -> Result<Binary> {
         let t = Instant::now();
         let img = Image::load(path)?;
-        let notes = Notes::load(&img.sha256);
-        Ok(Self::build(img, notes, t))
+        let mut notes = Notes::load(&img.sha256);
+        let noted = !notes.is_empty();
+        if noted && notes.source.is_empty() {
+            notes.source = img.file_name();
+            let _ = notes.save();
+        }
+        let b = Self::build(img, notes, t);
+        if noted {
+            let _ = prints::keep(&b);
+        }
+        Ok(b)
     }
 
     pub fn build(img: Image, notes: Notes, t: Instant) -> Binary {
@@ -84,6 +96,11 @@ impl Binary {
         if let Some(n) = self.notes.read().unwrap().names.get(&va) {
             return Some(n.clone());
         }
+        self.names.get(&va).cloned()
+    }
+
+    /// The name the file itself has for an address.
+    pub fn own_name(&self, va: u64) -> Option<String> {
         self.names.get(&va).cloned()
     }
 
@@ -257,6 +274,18 @@ impl Binary {
 
     pub fn disasm_fn(&self, f: Function) -> Vec<Insn> {
         self.disasm(f.addr, (f.end - f.addr) as usize, usize::MAX)
+    }
+
+    /// Struct fields that the instructions of a function use, by address.
+    pub fn fields_in(&self, f: Function) -> HashMap<u64, String> {
+        let (typed, structs) = {
+            let n = self.notes.read().unwrap();
+            if !n.typed.iter().any(|t| (f.addr..f.end).contains(&t.at)) {
+                return HashMap::new();
+            }
+            (n.typed.clone(), n.structs.clone())
+        };
+        types::follow(self, f, &typed, &structs).comments
     }
 
     // ---- strings -----------------------------------------------------------

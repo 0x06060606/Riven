@@ -5,6 +5,7 @@ use riven::config::{Api, Approval, Config, McpServer, Provider, State};
 use riven::goal::{Goal, Status as GoalStatus};
 use riven::llm::Client;
 use riven::mcp::{Hub, Places, Status};
+use riven::re::export::{self, Tool};
 use riven::swarm::Status as WorkerStatus;
 use riven::tools::{Tools, Workspace, native};
 use riven::tui::text::plain;
@@ -76,11 +77,24 @@ enum Command {
         /// with status 2 if it is not
         #[arg(long)]
         goal: bool,
+        /// Stop after this much, such as 2M new tokens or $5
+        #[arg(long)]
+        budget: Option<String>,
         #[command(flatten)]
         model: ModelArgs,
     },
     /// Analyse a binary and print the overview; uses no model
     Analyze { target: PathBuf },
+    /// Write names, comments and structs as a script for IDA or Ghidra
+    Export {
+        target: PathBuf,
+        /// ida or ghidra
+        #[arg(long)]
+        to: String,
+        /// Folder for the script. Default: this one
+        #[arg(short, long, value_name = "DIR")]
+        out: Option<PathBuf>,
+    },
     /// Run one tool directly; uses no model
     Tool {
         name: String,
@@ -195,7 +209,12 @@ async fn run(cli: Cli) -> Result<()> {
             };
             riven::tui::run(cfg, opts).await
         }
-        Some(Command::Run { prompt, target, project, goal, model }) => {
+        Some(Command::Run { prompt, target, project, goal, budget, model }) => {
+            let mut cfg = cfg;
+            if let Some(b) = budget {
+                riven::budget::Budget::parse(&b)?;
+                cfg.budget = Some(b);
+            }
             if !headless(cfg, prompt, target, project, goal, model).await? {
                 std::process::exit(2);
             }
@@ -204,6 +223,14 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Analyze { target }) => {
             let b = riven::re::Binary::open(&target)?;
             print!("{}", plain(&native::overview(&b)));
+            Ok(())
+        }
+        Some(Command::Export { target, to, out }) => {
+            let to = Tool::parse(&to).context("--to must be ida or ghidra")?;
+            let b = riven::re::Binary::open(&target)?;
+            let p = export::save(&b, to, &out.unwrap_or_else(|| ".".into()))?;
+            println!("{}", p.display());
+            eprintln!("{}", to.how());
             Ok(())
         }
         Some(Command::Tool { name, args, target }) => {
@@ -366,6 +393,7 @@ async fn headless(
         }
     }
     let _ = job.await;
+    riven::debug::finish();
     mcp.stop().await;
     match failed {
         Some(e) => bail!("{}", plain(&e)),

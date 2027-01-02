@@ -194,8 +194,16 @@ pub struct Config {
     pub goal_steps: usize,
     /// Agents a swarm runs at the same time. 0 turns swarms off.
     pub swarm_workers: usize,
+    /// Model for the workers of a swarm. Default: the same as the lead's.
+    pub swarm_model: Option<String>,
+    /// Where that model is, if not at the lead's provider.
+    pub swarm_provider: Option<String>,
+    /// What a conversation may use before it pauses, such as `5M` or `$10`.
+    pub budget: Option<String>,
     /// Offer the model the screen, mouse and keyboard. It still has to ask.
     pub computer: bool,
+    /// Offer the debugger. Running a program still has to be allowed.
+    pub debugger: bool,
     /// Longest tool result passed to the model, in characters.
     pub max_tool_output: usize,
     /// Extra text for the system prompt.
@@ -216,7 +224,11 @@ impl Default for Config {
             max_steps: 100,
             goal_steps: 1000,
             swarm_workers: 4,
+            swarm_model: None,
+            swarm_provider: None,
+            budget: None,
             computer: true,
+            debugger: true,
             max_tool_output: 24_000,
             instructions: None,
             providers: BTreeMap::new(),

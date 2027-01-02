@@ -27,6 +27,9 @@ pub struct Port {
     pub path: String,
     /// `partial`, `written` or `verified`.
     pub status: String,
+    /// Cases on which it was compared with the original.
+    #[serde(default)]
+    pub checked: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -39,6 +42,18 @@ pub struct Notes {
     pub findings: Vec<Finding>,
     #[serde(default)]
     pub ports: BTreeMap<u64, Port>,
+    /// Name of the file, to recognise a later version of it.
+    #[serde(default)]
+    pub source: String,
+    /// For notes inside functions and on data: the function and the position of
+    /// the instruction that is at, or refers to, the address.
+    #[serde(default)]
+    pub spots: BTreeMap<u64, (u64, u32)>,
+    #[serde(default)]
+    pub structs: super::types::Structs,
+    /// Where registers point at structs.
+    #[serde(default)]
+    pub typed: Vec<super::types::Typed>,
     #[serde(skip)]
     file: Option<PathBuf>,
 }
@@ -56,6 +71,14 @@ impl Notes {
         };
         n.file = Some(file);
         n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+            && self.comments.is_empty()
+            && self.findings.is_empty()
+            && self.ports.is_empty()
+            && self.structs.is_empty()
     }
 
     pub fn save(&self) -> Result<()> {

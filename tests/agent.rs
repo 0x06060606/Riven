@@ -125,10 +125,14 @@ struct Rig {
 }
 
 async fn rig(m: &Mock, window: usize, mcp: BTreeMap<String, McpServer>, api: Api) -> Rig {
+    rig_with(Config::default(), m, window, mcp, api).await
+}
+
+async fn rig_with(cfg: Config, m: &Mock, window: usize, mcp: BTreeMap<String, McpServer>, api: Api) -> Rig {
     let hub = Hub::start(&mcp, Places { cwd: std::env::temp_dir(), target: None });
     let tools = Arc::new(Tools { ws: Arc::new(Workspace::new(std::env::temp_dir())), mcp: hub });
     let (tx, ev) = unbounded_channel();
-    let (mut a, shared) = Agent::new(&Config::default(), tools.clone(), tx);
+    let (mut a, shared) = Agent::new(&cfg, tools.clone(), tx);
     let p = Provider { base_url: m.url.clone(), api, ..Default::default() };
     a.set_client(Arc::new(Client::new("mock", p, "claude-opus-5-6".into()).unwrap()), window);
     let (cmd, rx) = unbounded_channel();
@@ -1285,4 +1289,152 @@ async fn compacting_does_not_change_the_size_of_the_model() {
         }
     }
     assert!(seen.len() > 6 && seen.iter().all(|n| *n == 900_000), "{seen:?}");
+}
+
+/// Not a test of its own: an engine whose emulator knows one function, `3 * a + 1`.
+#[test]
+fn engine_that_emulates() {
+    if std::env::var_os("RIVEN_TEST_EMULATOR").is_none() {
+        return;
+    }
+    println!();
+    for l in std::io::stdin().lines() {
+        let m: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        let r = match m["method"].as_str().unwrap() {
+            "initialize" => json!({"capabilities": {"tools": {}}}),
+            "tools/list" => {
+                json!({"tools": [{"name": "emulate_function", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": true}}]})
+            }
+            "tools/call" => {
+                let a = m["params"]["arguments"]["args"][0].as_str().unwrap();
+                let a = u64::from_str_radix(&a[2..], 16).unwrap();
+                let ret = a.wrapping_mul(3).wrapping_add(1);
+                let v = json!({"status": "complete", "stop": {"reason": "returned"}, "return": {"rax": format!("{ret:#x}")},
+                    "entry": {"arguments": [{"value": format!("{a:#x}")}]}, "memory_written": {"ranges": [], "total_ranges": 0}});
+                json!({"content": [{"type": "text", "text": v.to_string()}]})
+            }
+            _ => continue,
+        };
+        println!("{}", json!({"jsonrpc": "2.0", "id": m["id"], "result": r}));
+    }
+}
+
+/// Not a test of its own: the program that the next test checks.
+#[test]
+fn rewrite_to_be_checked() {
+    let (Some(f), Ok(times)) = (std::env::var_os("RIVEN_CASES"), std::env::var("RIVEN_TEST_FACTOR")) else { return };
+    println!();
+    for l in std::fs::read_to_string(f).unwrap().lines() {
+        let (n, a) = l.split_once(" int:0x").unwrap();
+        let a = u64::from_str_radix(a, 16).unwrap() as u32;
+        println!("RIVEN {n} {}", a.wrapping_mul(times.parse().unwrap()).wrapping_add(1));
+    }
+}
+
+#[tokio::test]
+async fn a_rewrite_is_verified_only_by_comparison() {
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let cmd = |times: u32| {
+        let run = format!("'{exe}' --exact rewrite_to_be_checked --nocapture");
+        if cfg!(windows) {
+            format!("$env:RIVEN_TEST_FACTOR='{times}'; & {run}")
+        } else {
+            format!("RIVEN_TEST_FACTOR={times} {run}")
+        }
+    };
+    let check = |times| json!({"target": "sample_scale", "cases": [[1], [7]], "path": "a.rs", "command": cmd(times)});
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("a.rs"), "x").unwrap();
+    let m = mock(vec![
+        calls(&[("mark_rewritten", json!({"target": "sample_scale", "path": "a.rs", "status": "verified"}))]),
+        calls(&[("check_rewrite", check(2))]),
+        calls(&[("check_rewrite", check(3))]),
+        text("ok"),
+    ])
+    .await;
+    let engine = McpServer {
+        command: exe.clone(),
+        args: ["--exact", "engine_that_emulates", "--nocapture"].map(String::from).to_vec(),
+        env: BTreeMap::from([("RIVEN_TEST_EMULATOR".into(), "1".into())]),
+        ..Default::default()
+    };
+    let mut r = rig(&m, 100_000, BTreeMap::from([("em".to_string(), engine)]), Api::Chat).await;
+    r.tools.ws.set_project(d.path()).unwrap();
+    // A file of its own, because notes are kept by content.
+    let mut elf = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/samples/elf-x64.so")).unwrap();
+    elf.extend(b"proof");
+    std::fs::write(d.path().join("p.so"), elf).unwrap();
+    let b = r.tools.ws.open(&d.path().join("p.so")).unwrap();
+    r.cmd.send(Cmd::Submit("go".into(), CancellationToken::new())).ok().unwrap();
+    let (mut asked, mut marks) = (vec![], vec![]);
+    loop {
+        match tokio::time::timeout(Duration::from_secs(60), r.ev.recv()).await.expect("stuck").unwrap() {
+            Event::Approve { scope, reply, .. } => {
+                asked.push(scope);
+                drop(reply.send(Decision::Once));
+            }
+            Event::ToolEnd { .. } => marks.extend(b.notes.read().unwrap().ports.values().map(|p| (p.status.clone(), p.checked))),
+            Event::TurnEnd { error, .. } => break assert_eq!(error, None),
+            _ => {}
+        }
+    }
+    assert_eq!(asked, [format!("run_command: {}", cmd(2)), format!("run_command: {}", cmd(3))]);
+    assert_eq!(marks, [("written".into(), 0), ("partial".into(), 0), ("verified".into(), 26)]);
+    let seen = m.seen.lock().unwrap();
+    let last = |i: usize| seen[i]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(last(1).contains("not `verified` yet"), "{}", last(1));
+    assert!(last(2).contains("original 0x16\n    rewrite  0xf"), "{}", last(2));
+    assert!(last(3).contains("agrees on 26 of 26; marked as verified"), "{}", last(3));
+}
+
+/// A step that uses this much.
+fn costly(s: Step, input: u64, cached: u64) -> Step {
+    let Step::Sse(mut ev) = s else { panic!() };
+    ev.retain(|e| e.get("usage").is_none());
+    ev.push(json!({"choices": [], "usage": {"prompt_tokens": input, "completion_tokens": 0, "prompt_tokens_details": {"cached_tokens": cached}}}));
+    Step::Sse(ev)
+}
+
+#[tokio::test]
+async fn a_budget_stops_the_work_and_can_be_raised() {
+    use riven::budget::Budget;
+    let look = |n: u64, cached| costly(calls(&[("list_dir", json!({"path": "."}))]), n, cached);
+    let m = mock(vec![look(50_000, 49_500), look(450, 0), look(100, 0), text("done")]).await;
+    let cfg = Config { budget: Some("1k".into()), ..Default::default() };
+    let mut r = rig_with(cfg, &m, 1_000_000, BTreeMap::new(), Api::Chat).await;
+    r.set_goal("a long job");
+    let ev = r.turn("go", || Decision::No).await;
+    let notes: Vec<&String> = ev.iter().filter_map(|e| if let Event::Notice(n) = e { Some(n) } else { None }).collect();
+    assert_eq!(error(&ev), None);
+    assert_eq!(notes.iter().filter(|n| n.starts_with("budget: ")).count(), 1, "{notes:?}");
+    assert!(notes.last().unwrap().contains("the budget is used up"), "{notes:?}");
+    assert_eq!((r.status(), m.seen.lock().unwrap().len()), (riven::goal::Status::Paused, 3));
+    // Asking again does not get around it, but raising it does.
+    r.turn("go on", || Decision::No).await;
+    assert_eq!(m.seen.lock().unwrap().len(), 3);
+    *r.shared.budget.lock().unwrap() = Some(Budget::parse("1k").unwrap());
+    assert_eq!(said(&r.turn("go on", || Decision::No).await), "done");
+}
+
+#[tokio::test]
+async fn a_swarm_has_its_own_model_and_shares_the_budget() {
+    let m = routed(|who, after| match (who, after.len()) {
+        ("lead", 0) => swarm(&["a", "b", "c", "d", "e", "f"]),
+        ("lead", _) => text("ok"),
+        _ => costly(text("report"), 1000, 0),
+    })
+    .await;
+    let cfg = Config { swarm_model: Some("small-one".into()), budget: Some("1k".into()), ..Default::default() };
+    let mut r = rig_with(cfg, &m.mock, 100_000, BTreeMap::new(), Api::Chat).await;
+    let ev = r.turn("go", || Decision::No).await;
+    let out = ev.iter().find_map(|e| if let Event::ToolEnd { out, .. } = e { Some(out.text.clone()) } else { None }).unwrap();
+    assert!(out.starts_with("4 of 6 workers finished") && out.contains("Not started."), "{out}");
+    let models: Vec<String> = m.mock.seen.lock().unwrap().iter().map(|v| v["model"].as_str().unwrap().into()).collect();
+    assert_eq!(models, ["claude-opus-5-6", "small-one", "small-one", "small-one", "small-one"], "and the lead stops as well");
+    // A mistake in the configuration is said, not worked around.
+    let m = routed(|_, after| if after.is_empty() { swarm(&["a"]) } else { text("ok") }).await;
+    let cfg = Config { swarm_provider: Some("nowhere".into()), ..Default::default() };
+    let mut r = rig_with(cfg, &m.mock, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.turn("go", || Decision::No).await;
+    assert!(m.mock.result().contains("unknown provider `nowhere`"));
 }

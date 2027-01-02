@@ -343,6 +343,10 @@ pub fn gist(name: &str, args: &Value) -> String {
     if name == crate::computer::TOOL {
         return crate::computer::Action::parse(a).map(|x| clean(&x.say())).unwrap_or_default();
     }
+    if name == crate::debug::TOOL {
+        let what = ["program", "process", "target", "filter"].iter().find_map(|k| one(&a[*k])).unwrap_or_default();
+        return clean(&format!("{} {what}", one(&a["action"]).unwrap_or_default())).trim().into();
+    }
     if name == swarm::TOOL {
         let brief = a["brief"].as_str().unwrap_or_default();
         return clean(brief.trim().lines().next().unwrap_or("")).trim().into();
@@ -390,6 +394,7 @@ fn outcome(name: &str, out: &str, ok: bool) -> String {
         "open_target" | "overview" => out.lines().find_map(|l| l.strip_prefix("kind: ")).unwrap_or("").into(),
         "run_command" => last.trim_matches(['[', ']']).into(),
         crate::goal::TOOL if first.starts_with("not closed") => "checking the result first".into(),
+        crate::debug::TOOL => first.into(),
         crate::computer::TOOL => out.lines().find_map(|l| l.strip_prefix("in front: ")).unwrap_or("").into(),
         swarm::TOOL => first.split("; ").next().unwrap_or(first).into(),
         crate::goal::TOOL => first.split(". ").next().unwrap_or(first).into(),
@@ -416,6 +421,7 @@ fn tool(x: &Tool, open: bool, w: usize, t: &Theme, secs: f32) -> Vec<Line<'stati
         crate::goal::TOOL => "◎",
         swarm::TOOL => "⁂",
         crate::computer::TOOL => "▣",
+        crate::debug::TOOL => "◉",
         _ if engine.is_some() => "◈",
         _ => "◆",
     };

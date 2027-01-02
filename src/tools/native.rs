@@ -40,6 +40,11 @@ pub const NAMES: &[&str] = &[
     "annotate",
     "record_finding",
     "patch_bytes",
+    "compare_versions",
+    "carry_notes",
+    "define_struct",
+    "use_struct",
+    "structs",
 ];
 
 pub fn defs() -> Vec<ToolDef> {
@@ -183,7 +188,7 @@ pub fn defs() -> Vec<ToolDef> {
             "mark_rewritten",
             "Record that a function has been rewritten in project code, so progress on a larger rewrite is tracked across sessions.",
             json!({"target": t, "path": {"type": "string", "description": "Source file, optionally with :line"},
-                "status": {"type": "string", "enum": ["partial", "written", "verified"], "description": "verified only after comparing behaviour with the original"}}),
+                "status": {"type": "string", "enum": ["partial", "written", "verified"], "description": "verified only after comparing behaviour with the original. Use check_rewrite for that if it is available; it sets this by itself"}}),
             &["target", "path", "status"],
         ),
         def(
@@ -193,6 +198,50 @@ pub fn defs() -> Vec<ToolDef> {
                 "patches": {"type": "array", "items": {"type": "object", "properties": {
                     "target": {"type": "string"}, "bytes": {"type": "string", "description": "Hex"}}, "required": ["target", "bytes"]}}}),
             &["output", "patches"],
+        ),
+        def(
+            "compare_versions",
+            "Compare a file with an earlier version of it: which functions changed, were added or removed. Also works when the old file is gone, if Riven has notes on it.",
+            page(
+                json!({"old": {"type": "string", "description": "The earlier version, in the workspace. Default: the latest one with the same name that Riven has notes on"},
+                "show": {"type": "string", "enum": ["changed", "added", "removed"]}}),
+            ),
+            &[],
+        ),
+        def(
+            "carry_notes",
+            "Take names, comments, findings and rewrite marks from an earlier version over to this file, matching functions by their code. Existing notes stay. It says which ones sit on code that changed.",
+            json!({"old": {"type": "string", "description": "As for compare_versions"}}),
+            &[],
+        ),
+        def(
+            "use_struct",
+            "Say that a register holds a pointer to a struct. Riven follows it through copies, the stack and calls, and disassembly then shows `Player.health` beside `[rbx + 0x14]`. It also lists offsets that are used but not defined yet, so start here when you recover a layout; the struct need not exist.",
+            json!({"target": {"type": "string", "description": format!("Where it holds: the start of a function for an argument, or an exact instruction. {TARGET}")},
+                "register": {"type": "string", "description": "Such as rcx, rdi or x0"},
+                "name": {"type": "string", "description": "The struct"},
+                "follow_calls": {"type": "boolean", "description": "Carry it into called functions, default true"},
+                "remove": {"type": "boolean"}}),
+            &["target", "register"],
+        ),
+        def(
+            "define_struct",
+            "Create a struct or change some of its fields. Saved with the file and shared with everyone working on it. Fields you do not mention stay.",
+            json!({"name": {"type": "string"},
+                "size": {"type": "integer", "description": "Bytes, if known, for example from an allocation"},
+                "fields": {"type": "array", "items": {"type": "object", "properties": {
+                    "offset": {"type": ["integer", "string"], "description": "Such as 20 or 0x14"},
+                    "name": {"type": "string", "description": "Leave out to delete the field at this offset"},
+                    "type": {"type": "string", "description": "As in C: `int`, `float[3]`, `Weapon*`, or another struct"},
+                    "comment": {"type": "string"}}, "required": ["offset"]}},
+                "remove": {"type": "boolean", "description": "Delete the whole struct"}}),
+            &["name"],
+        ),
+        def(
+            "structs",
+            "Show structs as C, where they are used, and which offsets are used but not defined.",
+            json!({"name": {"type": "string", "description": "Only this one"}}),
+            &[],
         ),
     ];
     for d in v.iter_mut().filter(|d| {
@@ -235,6 +284,11 @@ pub fn run(ws: &Workspace, name: &str, args: &Value) -> Result<Output> {
         "record_finding" => record_finding(b, a),
         "mark_rewritten" => mark_rewritten(ws, b, a),
         "patch_bytes" => patch_bytes(ws, b, a),
+        "compare_versions" => super::versions::compare(ws, b, a),
+        "carry_notes" => super::versions::carry(ws, b, a),
+        "define_struct" => super::types::define(b, a),
+        "use_struct" => super::types::apply(b, a),
+        "structs" => super::types::list(b, a),
         _ => bail!("there is no tool named `{name}`"),
     }?;
     Ok(Output { file: Some(file), ..out })
@@ -494,9 +548,11 @@ fn mark_rewritten(ws: &Workspace, b: &Binary, a: Args) -> Result<Output> {
         a.opt("status").filter(|s| ["partial", "written", "verified"].contains(&s.as_str())).unwrap_or_else(|| "written".into());
     {
         let mut n = b.notes.write().unwrap();
-        n.ports.insert(f.addr, crate::re::notes::Port { path: path.clone(), status: status.clone() });
+        n.ports.insert(f.addr, crate::re::notes::Port { path: path.clone(), status: status.clone(), checked: 0 });
+        n.source = b.img.file_name();
         n.save()?;
     }
+    crate::re::prints::keep(b)?;
     let (d, t, db, tb) = progress(b);
     Ok(Output::text(format!(
         "{} is {status} in {path}; {d} of {t} functions, {}% of code",
@@ -616,6 +672,17 @@ pub fn overview(b: &Binary) -> String {
             );
         }
     }
+    if n.is_empty()
+        && let Some((_, e)) = super::versions::earlier(b)
+    {
+        let _ = writeln!(
+            o,
+            "\nnew version: Riven has {} names and {} findings on an earlier {}. carry_notes brings them over; compare_versions shows what changed.",
+            e.names.len(),
+            e.findings.len(),
+            i.file_name()
+        );
+    }
     if i.format == Format::Raw {
         let _ = writeln!(
             o,
@@ -733,7 +800,8 @@ fn function(ws: &Workspace, b: &Binary, a: Args) -> Result<Output> {
         let _ = writeln!(o, "imported by: {}", join(&used, 20));
     }
     if let Some(p) = b.notes.read().unwrap().ports.get(&f.addr) {
-        let _ = writeln!(o, "rewritten in {} ({})", p.path, p.status);
+        let proof = if p.checked > 0 { format!(", compared on {} cases", p.checked) } else { String::new() };
+        let _ = writeln!(o, "rewritten in {} ({}{proof})", p.path, p.status);
     }
     let strs = b.strings_of(f);
     if !strs.is_empty() {
@@ -1169,6 +1237,7 @@ fn annotate(b: &Binary, a: Args) -> Result<Output> {
         bail!("give a `name`, a `comment`, or both");
     }
     let before = b.place(va);
+    let spot = crate::re::prints::spot(b, va).filter(|s| s.0 != va);
     let mut n = b.notes.write().unwrap();
     if let Some(x) = &name {
         let x = x.trim();
@@ -1183,8 +1252,13 @@ fn annotate(b: &Binary, a: Args) -> Result<Output> {
     if let Some(c) = &comment {
         n.comments.insert(va, c.replace(['\n', '\r'], " "));
     }
+    if let Some(s) = spot {
+        n.spots.insert(va, s);
+    }
+    n.source = b.img.file_name();
     n.save()?;
     drop(n);
+    crate::re::prints::keep(b)?;
     let end = b.function(va).map_or(va + 1, |f| f.end);
     Ok(Output::text(match (name, comment) {
         (Some(x), None) => format!("{va:#x}: {before} is now {x}"),
@@ -1207,8 +1281,12 @@ fn record_finding(b: &Binary, a: Args) -> Result<Output> {
     // The same title again is an update, not a second finding.
     n.findings.retain(|x| x.title != f.title);
     n.findings.push(f);
+    n.source = b.img.file_name();
     n.save()?;
-    Ok(Output { focus: addr, ..Output::text(format!("saved as finding {} for this file", n.findings.len())) })
+    let count = n.findings.len();
+    drop(n);
+    crate::re::prints::keep(b)?;
+    Ok(Output { focus: addr, ..Output::text(format!("saved as finding {count} for this file")) })
 }
 
 fn patch_bytes(ws: &Workspace, b: &Binary, a: Args) -> Result<Output> {

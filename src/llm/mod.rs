@@ -355,7 +355,7 @@ impl Client {
         }
     }
 
-    fn clone_for(&self, model: &str) -> Client {
+    pub fn clone_for(&self, model: &str) -> Client {
         Client {
             http: self.http.clone(),
             provider_id: self.provider_id.clone(),

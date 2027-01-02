@@ -1,7 +1,9 @@
 //! The agent loop: ask the model, run the tools it wants, repeat.
 
+use crate::budget::Budget;
 use crate::computer;
 use crate::config::{Approval, Config};
+use crate::debug;
 use crate::goal::{self, Goal};
 use crate::llm::{Client, Delta, LlmError, Msg, Request, Stop, ToolDef, Usage, msg_tokens};
 use crate::session::{self, Meta};
@@ -98,6 +100,29 @@ const RETRIES: u32 = 3;
 const GOAL_RETRIES: u32 = 20;
 
 pub type SharedGoal = Arc<Mutex<Option<Goal>>>;
+pub type SharedBudget = Arc<Mutex<Option<Budget>>>;
+
+/// Who does the work in a swarm, if it is not the lead's own model.
+#[derive(Clone)]
+enum Helper {
+    /// Another model at the same provider.
+    Model(String),
+    Elsewhere(Arc<Client>),
+    /// It was configured, but cannot be used.
+    Broken(String),
+}
+
+impl Helper {
+    fn of(cfg: &Config) -> Option<Helper> {
+        let Some(id) = &cfg.swarm_provider else { return cfg.swarm_model.clone().map(Helper::Model) };
+        let made = cfg.provider(id).and_then(|p| {
+            let model = cfg.swarm_model.clone().or_else(|| p.model.clone());
+            let model = model.ok_or_else(|| anyhow::anyhow!("swarm_model is not set"))?;
+            Client::new(id, p, model)
+        });
+        Some(made.map_or_else(|e| Helper::Broken(format!("swarm_provider `{id}`: {e:#}")), |c| Helper::Elsewhere(Arc::new(c))))
+    }
+}
 
 pub struct Agent {
     client: Option<Arc<Client>>,
@@ -120,8 +145,15 @@ pub struct Agent {
     asking: Arc<tokio::sync::Mutex<()>>,
     /// Whether the model may use the screen, mouse and keyboard.
     computer: bool,
+    /// Whether it may run programs under the debugger.
+    debugger: bool,
     /// Agents a swarm runs at once.
     workers: usize,
+    helper: Option<Helper>,
+    /// Shared with workers, so that all of them together keep to it.
+    budget: SharedBudget,
+    /// What new conversations start with.
+    usual_budget: Option<Budget>,
     /// Set when this agent is a worker itself.
     seat: Option<Seat>,
     /// Tokens that workers used and `meta` does not include yet.
@@ -166,7 +198,7 @@ You are Riven, a reverse engineering agent working in a terminal with a human an
 - To rewrite a binary or part of it in another language, first settle the scope with the evidence: exports, entry points, data structures and dependencies. Lay out a normal project for the language (for Rust, a Cargo crate split into modules), then go function by function, callees before callers.
 - Reproduce behaviour, not instructions: write idiomatic code, and keep exact integer widths, wrapping, signedness, struct layouts and error paths where they can be observed. Note the original address above each function, such as `// 0x140001000`.
 - Never fill a gap with a guess that looks finished. Leave an explicit `todo!()` or its equivalent, saying what is unknown.
-- After each unit, build it with `run_command` and fix what fails. Write tests from constants and vectors found in the binary. Then call `mark_rewritten`; use `verified` only after comparing results with the original.
+- After each unit, build it with `run_command` and fix what fails. Write tests from constants and vectors found in the binary. Then call `mark_rewritten`. If `check_rewrite` is available, use it to compare the function with the original; otherwise use `verified` only after comparing results yourself.
 - `functions` with `rewritten: false` lists what is left. On a large job, work in batches and report progress.
 
 # Evidence
@@ -226,6 +258,7 @@ pub struct Shared {
     /// Id of the saved session; empty until something is saved.
     pub session: Arc<Mutex<String>>,
     pub goal: SharedGoal,
+    pub budget: SharedBudget,
 }
 
 impl Agent {
@@ -235,6 +268,14 @@ impl Agent {
         let saved: Arc<Mutex<String>> = Arc::default();
         let goal: SharedGoal = Arc::default();
         let choice: Choice = Arc::default();
+        let usual_budget = cfg.budget.as_deref().and_then(|b| match Budget::parse(b) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                let _ = tx.send(Event::Notice(format!("budget in config.toml: {e}")));
+                None
+            }
+        });
+        let budget: SharedBudget = Arc::new(Mutex::new(usual_budget.clone()));
         let a = Agent {
             client: None,
             msgs: vec![],
@@ -249,7 +290,11 @@ impl Agent {
             allowed: Arc::default(),
             asking: Arc::default(),
             computer: cfg.computer && computer::supported(),
+            debugger: cfg.debugger && debug::supported(),
             workers: cfg.swarm_workers.min(swarm::MAX_TASKS),
+            helper: Helper::of(cfg),
+            budget: budget.clone(),
+            usual_budget,
             seat: None,
             spent: Mutex::default(),
             inbox: inbox.clone(),
@@ -261,7 +306,7 @@ impl Agent {
             tools,
             tx,
         };
-        (a, Shared { approval, inbox, session: saved, goal, choice })
+        (a, Shared { approval, inbox, session: saved, goal, choice, budget })
     }
 
     /// Serve commands until the sender is dropped.
@@ -284,6 +329,7 @@ impl Agent {
                     self.measured = (0, 0);
                     self.announced = None;
                     *self.goal.lock().unwrap() = None;
+                    *self.budget.lock().unwrap() = self.usual_budget.clone();
                     self.goal_told = None;
                     self.allowed.lock().unwrap().clear();
                     self.usage();
@@ -297,6 +343,7 @@ impl Agent {
                         g.status = goal::Status::Paused;
                     }
                     *self.goal.lock().unwrap() = g;
+                    *self.budget.lock().unwrap() = self.meta.budget.clone().or_else(|| self.usual_budget.clone());
                     self.goal_told = None;
                     self.msgs = msgs;
                     self.measured = (0, 0);
@@ -354,6 +401,7 @@ impl Agent {
         self.meta.project = Some(ws.project());
         self.meta.project_chosen = ws.has_project();
         self.meta.goal = self.goal.lock().unwrap().clone();
+        self.meta.budget = self.budget.lock().unwrap().clone();
         if let Err(e) = session::save(&self.meta, &self.msgs) {
             self.emit(Event::Notice(format!("session not saved: {e:#}")));
         } else {
@@ -418,6 +466,9 @@ impl Agent {
         self.usage();
         if self.computer {
             computer::finish();
+        }
+        if let Some(p) = debug::held().filter(|_| self.debugger) {
+            self.emit(Event::Notice(format!("{p} is still held by the debugger and may stand still; /debug stop lets go of it")));
         }
         self.emit(Event::TurnEnd { error: r.err().map(|e| e.to_string()), cancelled: cancel.is_cancelled() });
     }
@@ -485,6 +536,14 @@ impl Agent {
             if step >= limit {
                 break;
             }
+            let over = self.budget.lock().unwrap().as_ref().filter(|b| b.spent()).map(Budget::show);
+            if let Some(b) = over {
+                self.pause_goal();
+                self.emit(Event::Notice(format!(
+                    "paused, because the budget is used up: {b}. /budget 2M allows that much more, /budget off removes it"
+                )));
+                return Ok(());
+            }
             if self.context() * 10 > self.window * 8 {
                 if let Err(e) = self.compact(cancel, false).await {
                     self.outlast(e, &mut failures, cancel).await?;
@@ -528,6 +587,7 @@ impl Agent {
             }
             if let Some(u) = reply.usage {
                 self.meta.usage.add(u);
+                self.charge(u);
             }
             let calls = reply.msg.calls.clone();
             let empty = reply.msg.text.trim().is_empty() && calls.is_empty();
@@ -587,6 +647,13 @@ impl Agent {
         self.pause_goal();
         self.emit(Event::Notice(format!("paused after {limit} steps; {how}")));
         Ok(())
+    }
+
+    fn charge(&self, u: Usage) {
+        let say = self.budget.lock().unwrap().as_mut().and_then(|b| b.add(u));
+        if let Some(s) = say {
+            self.emit(Event::Notice(s));
+        }
     }
 
     /// Wait after a failure that may pass, so the same request can be made again.
@@ -662,7 +729,7 @@ impl Agent {
         while i < calls.len() {
             // Changing the target must not race with calls that read it.
             let alone = |c: &crate::llm::Call| {
-                matches!(c.name.as_str(), "open_target" | "add_to_workspace" | swarm::TOOL)
+                matches!(c.name.as_str(), "open_target" | "add_to_workspace" | swarm::TOOL | debug::TOOL)
                     || parse_args(&c.args).is_ok_and(|a| self.tools.risk(&c.name, &a) != Risk::Safe)
             };
             let mut n = 1;
@@ -764,6 +831,7 @@ impl Agent {
             Err(e) => Output::error(format!("error: {e}")),
             Ok(a) if c.name == goal::TOOL => self.update_goal(&a),
             Ok(a) if c.name == computer::TOOL => self.use_computer(a, cancel).await,
+            Ok(a) if c.name == debug::TOOL => self.use_debugger(a, cancel).await,
             Ok(a) if c.name == swarm::TOOL => self.swarm(&c.id, a, cancel).await,
             Ok(a) => {
                 let a = match self.seated(c, a) {
@@ -809,6 +877,9 @@ impl Agent {
         if self.computer {
             v.push(computer::def());
         }
+        if self.debugger {
+            v.push(debug::def());
+        }
         if self.goal_active() {
             v.push(goal::def());
         }
@@ -824,6 +895,18 @@ impl Agent {
         // be let go before it stops.
         match tokio::task::spawn_blocking(move || computer::run(&args, &cancel)).await {
             Ok(Ok(t)) => Output::text(t),
+            Ok(Err(e)) => Output::error(format!("error: {e:#}")),
+            Err(e) => Output::error(format!("internal error: {e}")),
+        }
+    }
+
+    async fn use_debugger(&self, args: Value, cancel: &CancellationToken) -> Output {
+        if !self.debugger {
+            return Output::error("error: the debugger cannot be used here");
+        }
+        let (ws, cancel) = (self.tools.ws.clone(), cancel.clone());
+        match tokio::task::spawn_blocking(move || debug::run(&ws, &args, &cancel)).await {
+            Ok(Ok(o)) => o,
             Ok(Err(e)) => Output::error(format!("error: {e:#}")),
             Err(e) => Output::error(format!("internal error: {e}")),
         }
@@ -878,14 +961,14 @@ impl Agent {
     }
 
     /// An agent like this one, with a conversation of its own.
-    fn worker(&self, seat: Seat, tx: mpsc::UnboundedSender<Event>) -> Agent {
+    fn worker(&self, seat: Seat, (client, window): (Arc<Client>, usize), tx: mpsc::UnboundedSender<Event>) -> Agent {
         Agent {
-            client: self.client.clone(),
+            client: Some(client),
             tools: self.tools.clone(),
             msgs: vec![],
             system: format!("{}\n\n{}", self.system, swarm::WORKER),
             meta: Meta::default(),
-            window: self.window,
+            window,
             measured: (0, 0),
             max_steps: self.max_steps,
             goal_steps: self.goal_steps,
@@ -895,7 +978,11 @@ impl Agent {
             asking: self.asking.clone(),
             // There is only one mouse.
             computer: false,
+            debugger: false,
             workers: 0,
+            helper: None,
+            budget: self.budget.clone(),
+            usual_budget: None,
             seat: Some(seat),
             spent: Mutex::default(),
             inbox: Arc::default(),
@@ -919,12 +1006,13 @@ impl Agent {
             // Out of steps: what it found out must not be lost.
             if !done && error.is_none() && !cancel.is_cancelled() {
                 self.msgs.push(Msg::User {
-                    text: "Your steps are used up. Write the report now, without calling tools: what is done, what you know, and what is left.".into(),
+                    text: "Your steps or the budget are used up. Write the report now, without calling tools: what is done, what you know, and what is left.".into(),
                 });
                 if let Some(client) = self.client.clone() {
                     match self.ask(&client, &self.msgs, &self.defs(), &cancel, false).await {
                         Ok(r) => {
                             self.meta.usage.add(r.usage.unwrap_or_default());
+                            self.charge(r.usage.unwrap_or_default());
                             self.msgs.push(Msg::Assistant(r.msg));
                         }
                         Err(e) => error = Some(e.to_string()),
@@ -949,6 +1037,24 @@ impl Agent {
         if self.seat.is_some() || self.workers == 0 {
             return Output::error("error: swarms are not available here; do the work yourself");
         }
+        let Some(lead) = self.client.clone() else { return Output::error("error: no model selected") };
+        let who = match &self.helper {
+            None => (lead, self.window),
+            Some(Helper::Broken(e)) => return Output::error(format!("error: {e}. The analyst has to correct config.toml")),
+            Some(Helper::Model(m)) if *m == lead.model => (lead, self.window),
+            Some(h) => {
+                let c = if let Helper::Elsewhere(c) = h {
+                    c.clone()
+                } else if let Helper::Model(m) = h {
+                    Arc::new(lead.clone_for(m))
+                } else {
+                    lead
+                };
+                let n = crate::window(&c, &crate::config::State::load()).await;
+                self.emit(Event::Notice(format!("the swarm works with {}", c.model)));
+                (c, n)
+            }
+        };
         let brief = args["brief"].as_str().unwrap_or_default().to_string();
         let (ws, n) = (self.tools.ws.clone(), self.workers);
         let plan = match tokio::task::spawn_blocking(move || swarm::plan(&ws, &args, n)).await {
@@ -968,16 +1074,17 @@ impl Agent {
         let target = plan.target.as_ref().map(|b| b.img.path.clone());
         let jobs = (0..plan.jobs.len()).map(|i| {
             let seat = Seat { name: plan.jobs[i].name.clone(), claims: claims.clone(), target: target.clone() };
-            let (plan, board, brief) = (&plan, &board, &brief);
+            let (plan, board, brief, who) = (&plan, &board, &brief, who.clone());
             async move {
-                if cancel.is_cancelled() {
+                let broke = self.budget.lock().unwrap().as_ref().is_some_and(Budget::spent);
+                if cancel.is_cancelled() || broke {
                     board.set(i, swarm::Status::Stopped, "not started");
                     return (i, swarm::Report { text: "Not started.".into(), done: false, usage: Usage::default() });
                 }
                 board.set(i, swarm::Status::Working, "reading the brief");
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 // Made only now, so that names given by earlier workers are in it.
-                let mut job = self.worker(seat, tx).work(swarm::opening(plan, i, brief), cancel.clone());
+                let mut job = self.worker(seat, who, tx).work(swarm::opening(plan, i, brief), cancel.clone());
                 let r = loop {
                     tokio::select! {
                         biased;
@@ -1088,6 +1195,8 @@ impl Agent {
         // Providers reject a history with calls when no tools are declared.
         let defs = self.defs();
         let r = self.ask(&client, &ask, &defs, cancel, false).await?;
+        self.meta.usage.add(r.usage.unwrap_or_default());
+        self.charge(r.usage.unwrap_or_default());
         if r.stop == Stop::Cancelled {
             return Ok(());
         }

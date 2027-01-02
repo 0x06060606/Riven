@@ -320,6 +320,8 @@ impl Approval {
         let (engine, name) = super::transcript::title(&self.name, &serde_json::Value::Null);
         let verb: String = match self.name.as_str() {
             "run_command" => "Run this command?".into(),
+            crate::debug::TOOL if self.scope.starts_with("debug process") => "Attach the debugger?".into(),
+            crate::debug::TOOL => "Run this program under the debugger?".into(),
             _ if self.scope == crate::computer::SEE => "Let Riven see your screen?".into(),
             _ if self.scope == crate::computer::CONTROL => "Let Riven control your mouse and keyboard?".into(),
             "write_file" => "Write this file?".into(),

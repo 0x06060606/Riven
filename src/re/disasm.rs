@@ -32,11 +32,20 @@ impl SymbolResolver for Names {
 
 pub fn disassemble(bin: &Binary, va: u64, max_bytes: usize, max: usize) -> Vec<Insn> {
     let Some(code) = bin.img.bytes(va, max_bytes) else { return vec![] };
-    match bin.img.arch {
+    let mut v = match bin.img.arch {
         Arch::X86 | Arch::X64 => x86(bin, va, code, max),
         Arch::Arm64 => arm64(bin, va, code, max),
         Arch::Other => vec![],
+    };
+    if let Some(f) = bin.function_at(va) {
+        let fields = bin.fields_in(f);
+        for i in v.iter_mut().filter(|_| !fields.is_empty()) {
+            if let Some(c) = fields.get(&i.addr) {
+                i.comment = Some(i.comment.take().map_or_else(|| c.clone(), |o| format!("{c} | {o}")));
+            }
+        }
     }
+    v
 }
 
 fn x86(bin: &Binary, va: u64, code: &[u8], max: usize) -> Vec<Insn> {

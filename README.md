@@ -8,8 +8,10 @@
 - **Stronger with engines.** Connect [zword](https://github.com/sai2fast/zword), [REA](https://github.com/morluto/rea) or any other MCP server for decompilation, .NET, Android, firmware and more.
 - **Shows its work.** The code view follows the agent, and the strip at the top marks where in the file it has looked. Click any address to go there.
 - **Works on whole folders.** Open every binary of a program at once. The agent searches across them, and calls lead from one file into the next.
-- **Writes code.** It can rewrite a function, a library or a program in Rust or any other language, with diffs, undo and progress tracking.
+- **Writes code.** It can rewrite a function, a library or a program in Rust or any other language, with diffs, undo and progress tracking, and [compare the result with the original](#proving-a-rewrite).
 - **Works in parallel.** A [swarm](#swarms) of agents can divide the functions of a binary between them.
+- **Keeps up with updates.** [Notes carry over](#new-versions-and-structs) to the next version of a file, and structs are followed through the code.
+- **Debugs.** On Windows it can [run a program under a debugger](#debugging), and find out which functions a click runs.
 - **Uses the computer.** On Windows it can [see the screen and work the mouse and keyboard](#using-the-computer), with an overlay that shows what it does.
 - **Remembers.** Names, comments and findings are saved per file hash, and appear in every later disassembly.
 - **Asks first.** By default, nothing that runs a command or changes a file happens without your approval.
@@ -84,7 +86,21 @@ Ask for what you want, for example:
 
 Code goes to the **project folder**: the first folder you open, or the one you choose with `/project` or `--project`. Each change is shown as a diff. `/undo` takes back the file changes of the last turn, though not the effects of commands.
 
-Riven records which functions have been rewritten and where, and shows the share per binary. This is kept with the binary, so a long rewrite can continue in later sessions. The model marks its own progress, and `verified` means it says it compared behaviour with the original. Check that yourself before you rely on it.
+Riven records which functions have been rewritten and where, and shows the share per binary. This is kept with the binary, so a long rewrite can continue in later sessions.
+
+### Proving a rewrite
+
+With an engine that can emulate functions, such as zword, `verified` is not the model's to give. Riven runs the original function in the emulator on the model's test cases and on variations of its own, runs the rewrite on the same inputs without telling it what is expected, and compares return values and every byte written to the buffers. Only when all of that agrees, on at least eight cases, is a function marked as verified. Running the rewrite needs the same approval as any command.
+
+It is strong evidence, not a proof for every input. What a function writes to globals is not compared, calls into the system have to be replaced by stubs, and functions that work on large linked structures are hard to feed. Without such an engine, `verified` is only what the model says.
+
+## New versions and structs
+
+Names, comments, findings and structs belong to one exact file. When a program is updated, Riven recognises the earlier version by its name and offers to take the notes along: ask it to *carry the notes over*, or what changed since the last version. It matches functions by their code, strings and calls, and says which notes sit on code that changed. For this it saves a fingerprint of every function with your first note, so the old file need not exist any more. Between monthly builds of Windows libraries about 99% of the named functions are matched correctly. After a change of compiler it is far less.
+
+**Structs** are shared by everyone who works on a file, swarms included. Once Riven knows that a register points at a `Player`, the disassembly shows `Player.health` beside `[rbx + 0x14]`, also after the pointer was copied, kept on the stack, or passed to another function. Offsets that are used but not explained yet are listed, which is how a layout is worked out step by step.
+
+`/export ida` and `/export ghidra`, or `riven export app.exe --to ghidra`, write all of this as a script for those tools. The Ghidra one also types the arguments of functions, so its decompiler shows fields by name.
 
 ## Goals
 
@@ -127,6 +143,26 @@ While it does, the edges of the screen glow, the pointer carries a Riven tag, an
 
 The model must be able to see images, and should be good at finding its way around a screen. `computer = false` turns all of this off.
 
+## Debugging
+
+On 64-bit Windows, Riven can start a program under its debugger or attach to one that runs:
+
+```text
+/debug Find the function behind the Save button
+/debug stop
+```
+
+It can set breakpoints, step, read registers and memory, show a struct with its values, log the arguments of calls, and trace which functions run while you do something. Addresses and names are those of the file, as everywhere else.
+
+> [!WARNING]
+> This really runs the program, with your rights. Debug malware only in a virtual machine.
+
+- Riven asks for each program, and again for other arguments, before it starts or attaches. `readonly` mode refuses it, and `unrestricted` does not ask.
+- A program stands still while it is stopped at a breakpoint. `/debug stop` lets go: a program that Riven started ends, and one that it attached to goes on. The same happens when you leave Riven.
+- 32-bit programs, and programs that run as administrator unless Riven does too, are out of reach. Programs that defend themselves against debuggers will notice it.
+
+`debugger = false` turns this off.
+
 ## Swarms
 
 For a job with many independent parts, let several agents work at the same time:
@@ -143,7 +179,13 @@ The agent you talk to leads. It writes a brief, and either divides the work itse
 - The [approval mode](#approval-modes) applies to workers too. The card says which one is asking, and "always" covers them all.
 - Esc stops the whole swarm. What the workers named, recorded and wrote is kept, and `/undo` takes back their files together. Their conversations are not saved, only the reports.
 
-A swarm is faster, not cheaper: every worker reads the brief and the overview again, and pays for its own context.
+A swarm is faster, not cheaper: every worker reads the brief and the overview again, and pays for its own context. `swarm_model` gives the workers a cheaper model than the one that leads, and `swarm_provider` says where it is if that is elsewhere.
+
+## Budgets
+
+`/budget 2M` lets the conversation use two million more new tokens, and `/budget $5` five dollars, if the provider reports prices. Swarms count as well. Input that the provider had cached does not count, because it is most of a long conversation and costs little. Riven says when 80% is used and pauses at the limit, goals included; `/budget 2M` again allows that much more, and `/budget off` removes it. Requests that are already running are finished, so it can go a little over.
+
+`budget = "5M"` in the configuration gives every new conversation one, and `riven run --budget 2M` a single run.
 
 ## Approval modes
 
@@ -208,6 +250,7 @@ An engine with more than 32 tools, such as REA, is offered to the model through 
 riven run "Where does this program check its licence?" -t app.exe   # answer on standard output
 riven run "Rewrite core.dll in Rust" -t . --allow-edits             # a folder, writing code
 riven analyze app.exe                                               # overview, no model
+riven export app.exe --to ida                                       # names and structs as a script
 riven tool xrefs '{"target": "CreateFileW"}' -t app.exe             # one tool, no model
 riven doctor                                                        # check providers and engines
 ```
@@ -224,7 +267,11 @@ motion = true               # animations
 max_steps = 100             # model calls per turn before pausing
 goal_steps = 1000           # the same while a goal is active
 swarm_workers = 4           # agents a swarm runs at once; 0 turns swarms off
+swarm_model = "small-model" # model for the workers; default: the lead's
+swarm_provider = "openai"   # where that is, if elsewhere
+budget = "5M"               # what a new conversation may use
 computer = true             # offer the screen, mouse and keyboard (Windows)
+debugger = true             # offer the debugger (Windows)
 instructions = "Prefer short answers."
 
 [providers.work]
