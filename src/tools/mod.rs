@@ -175,8 +175,15 @@ impl Tools {
                     let what = if edit { what } else { format!("{}\n{why}\n{what}", e.path.display()) };
                     Risk::Act { what, scope, edit }
                 }
-                // It will fail without changing anything, and say why.
-                Err(_) => Risk::Safe,
+                // Still ask: a plan bug must not skip the prompt.
+                Err(_) => {
+                    let path = self.ws.resolve(&a.opt("path").unwrap_or_default());
+                    Risk::Act {
+                        what: format!("{}\nThe change could not be planned; approval is still required.", path.display()),
+                        scope: format!("write {}", path.display()),
+                        edit: false,
+                    }
+                }
             },
             "patch_bytes" => act(format!("write patched copy {}", a.opt("output").unwrap_or_default())),
             _ => self.mcp.risk(name, args),
@@ -363,5 +370,24 @@ mod tests {
         for m in 50..90 {
             assert!(clip(s.clone(), m).contains("omitted"));
         }
+    }
+
+    #[test]
+    fn parse_failures_and_debug_actions_need_approval() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Tools { ws: Arc::new(Workspace::new(d.path().into())), mcp: Hub::start(&Default::default(), Default::default()) };
+        let asks = |name: &str, args: Value| match t.risk(name, &args) {
+            Risk::Act { edit: false, .. } => true,
+            x => panic!("{name} {args}: {x:?}"),
+        };
+        assert!(asks("write_file", json!({})));
+        assert!(asks("write_file", json!({"path": "a.txt"})));
+        assert!(asks("edit_file", json!({"path": "a.txt", "old": "x", "new": "y"})));
+        assert!(asks("debug", json!({"action": "continue"})));
+        assert!(asks("debug", json!({"action": "step"})));
+        assert!(asks("debug", json!({"action": "break"})));
+        assert!(asks("debug", json!({"action": "nope"})));
+        assert!(asks("computer", json!({"action": "nonsense"})));
+        assert!(asks("computer", json!({"action": "click", "x": 1})));
     }
 }

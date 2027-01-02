@@ -1,7 +1,8 @@
 //! Watching a program while it runs. 64-bit Windows programs only for now.
 //!
 //! This is the one place where Riven runs a target itself, so each program
-//! needs the analyst's consent before it is started or attached to.
+//! needs the analyst's consent before it is started or attached to, and before
+//! any later debug action.
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod win;
@@ -107,28 +108,29 @@ fn program(ws: &Workspace, file: Option<&str>, program: Option<&str>) -> Result<
 
 pub fn risk(ws: &Workspace, args: &Value) -> Risk {
     let file = Args(args).opt("file");
+    let act = |what: String, scope: String| Risk::Act { what, scope, edit: false };
+    let warn = "This really runs the program, with your rights. Do that to malware only in a virtual machine.";
     match Action::parse(args) {
         Ok(Action::Start { program: p, args }) => match program(ws, file.as_deref(), p.as_deref()) {
-            Ok(p) => Risk::Act {
-                what: format!(
-                    "{} {args}\nThis really runs the program, with your rights. Do that to malware only in a virtual machine.",
-                    p.display()
-                ),
-                scope: format!("debug {} {args}", p.display()),
-                edit: false,
-            },
-            // It fails, and says why.
-            Err(_) => Risk::Safe,
+            Ok(p) => act(format!("{} {args}\n{warn}", p.display()), format!("debug {} {args}", p.display())),
+            // Still ask: a resolve bug must not skip the prompt.
+            Err(_) => {
+                let name = p.as_deref().or(file.as_deref()).unwrap_or("a program");
+                act(format!("{name} {args}\n{warn}"), format!("debug start {name} {args}"))
+            }
         },
-        Ok(Action::Attach { process }) => Risk::Act {
-            what: format!(
+        Ok(Action::Attach { process }) => act(
+            format!(
                 "attach to {process}\nRiven can then read everything in this program, and it stands still while it is stopped."
             ),
-            scope: format!("debug process {process}"),
-            edit: false,
-        },
-        // All else works on a program the analyst has agreed to.
-        _ => Risk::Safe,
+            format!("debug process {process}"),
+        ),
+        Ok(_) => {
+            let action = Args(args).opt("action").unwrap_or_else(|| "debug".into());
+            act(format!("{action}\nThis acts on a program under the debugger."), format!("debug {action}"))
+        }
+        // A call that cannot be classified still needs approval.
+        Err(_) => act("debug (could not be understood)\nThis acts on a program under the debugger.".into(), "debug".into()),
     }
 }
 
@@ -175,16 +177,18 @@ mod tests {
         let ws = Workspace::new(d.path().into());
         ws.open(&exe).unwrap();
         let scope = |v: Value| match risk(&ws, &v) {
-            Risk::Act { scope, edit: false, .. } => Some(scope),
-            Risk::Safe => None,
+            Risk::Act { scope, edit: false, .. } => scope,
             x => panic!("{x:?}"),
         };
-        let a = scope(json!({"action": "start"})).unwrap();
-        let b = scope(json!({"action": "start", "args": "--delete"})).unwrap();
+        let a = scope(json!({"action": "start"}));
+        let b = scope(json!({"action": "start", "args": "--delete"}));
         assert!(a.contains("a.exe") && a != b, "other arguments are another question");
-        assert_eq!(scope(json!({"action": "attach", "process": 1234})).unwrap(), "debug process 1234");
-        assert_eq!(scope(json!({"action": "continue"})), None);
-        assert_eq!(scope(json!({"action": "start", "program": "missing.exe"})), None, "that only fails");
+        assert_eq!(scope(json!({"action": "attach", "process": 1234})), "debug process 1234");
+        assert_eq!(scope(json!({"action": "continue"})), "debug continue");
+        assert_eq!(scope(json!({"action": "step"})), "debug step");
+        assert_eq!(scope(json!({"action": "status"})), "debug status");
+        assert!(scope(json!({"action": "start", "program": "missing.exe"})).contains("missing.exe"), "unresolved still asks");
+        assert_eq!(scope(json!({"action": "x"})), "debug", "parse failure still asks");
         assert!(Action::parse(&json!({"action": "break"})).is_err() && Action::parse(&json!({"action": "x"})).is_err());
     }
 }

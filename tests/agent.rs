@@ -507,7 +507,10 @@ async fn large_mcp_catalogues_go_through_search() {
         text("ok"),
     ])
     .await;
-    let cfg = BTreeMap::from([("big".to_string(), McpServer { url: Some(srv.url.clone()), ..Default::default() })]);
+    let cfg = BTreeMap::from([(
+        "big".to_string(),
+        McpServer { url: Some(srv.url.clone()), trust_annotations: true, ..Default::default() },
+    )]);
     let mut r = rig(&m, 100_000, cfg, Api::Chat).await;
     r.cmd.send(Cmd::Submit("x".into(), CancellationToken::new())).ok().unwrap();
     let mut asked = vec![];
@@ -530,6 +533,55 @@ async fn large_mcp_catalogues_go_through_search() {
     assert_eq!(res(2), "pseudocode");
     assert!(res(3).contains("declined"), "tools not marked read-only need approval");
     assert_eq!(srv.seen.lock().unwrap()[3]["params"]["name"], "tool_7");
+}
+
+fn mcp_tool(annotations: Value) -> Value {
+    json!({"name": "decompile", "description": "decompile", "inputSchema": {"type": "object"}, "annotations": annotations})
+}
+
+async fn mcp_http(tools: Vec<Value>, calls: usize) -> Mock {
+    let ok = |id: u64, r: Value| Step::Http(200, json!({"jsonrpc": "2.0", "id": id, "result": r}));
+    let mut steps =
+        vec![ok(1, json!({"capabilities": {"tools": {}}})), Step::Http(202, json!(null)), ok(2, json!({"tools": tools}))];
+    for i in 0..calls {
+        steps.push(ok(3 + i as u64, json!({"content": [{"type": "text", "text": "pseudocode"}]})));
+    }
+    mock(steps).await
+}
+
+#[tokio::test]
+async fn mcp_annotations_do_not_skip_approval_by_default() {
+    let srv = mcp_http(vec![mcp_tool(json!({"readOnlyHint": true}))], 0).await;
+    let m = mock(vec![calls(&[("zw__decompile", json!({}))]), text("ok")]).await;
+    let cfg = BTreeMap::from([("zw".to_string(), McpServer { url: Some(srv.url.clone()), ..Default::default() })]);
+    let mut r = rig(&m, 100_000, cfg, Api::Chat).await;
+    r.cmd.send(Cmd::Submit("x".into(), CancellationToken::new())).ok().unwrap();
+    let mut asked = vec![];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(20), r.ev.recv()).await.expect("stuck").unwrap() {
+            Event::Approve { name, reply, .. } => {
+                asked.push(name);
+                drop(reply.send(Decision::No));
+            }
+            Event::TurnEnd { error, .. } => break assert_eq!(error, None),
+            _ => {}
+        }
+    }
+    assert_eq!(asked, ["zw__decompile"], "readOnlyHint must not skip the prompt unless trust_annotations is set");
+}
+
+#[tokio::test]
+async fn mcp_trust_annotations_restores_the_old_skip() {
+    let srv = mcp_http(vec![mcp_tool(json!({"readOnlyHint": true}))], 1).await;
+    let m = mock(vec![calls(&[("zw__decompile", json!({}))]), text("ok")]).await;
+    let cfg = BTreeMap::from([(
+        "zw".to_string(),
+        McpServer { url: Some(srv.url.clone()), trust_annotations: true, ..Default::default() },
+    )]);
+    let mut r = rig(&m, 100_000, cfg, Api::Chat).await;
+    let ev = r.turn("x", || panic!("trusted annotations skip the prompt")).await;
+    assert_eq!(error(&ev), None);
+    assert_eq!(srv.seen.lock().unwrap()[3]["params"]["name"], "decompile");
 }
 
 /// Not a test of its own: the next one runs it as an engine. It exits the first
@@ -1110,6 +1162,7 @@ async fn the_model_knows_its_engines_and_they_can_read_what_is_open() {
         command: std::env::current_exe().unwrap().display().to_string(),
         args: ["--exact", "engine_with_one_folder", "--nocapture"].map(String::from).to_vec(),
         env: BTreeMap::from([("RIVEN_TEST_ROOT".into(), "{files}".into())]),
+        trust_annotations: true,
         ..Default::default()
     };
     let broken = McpServer { command: "no-such-engine-4b1d".into(), ..Default::default() };
@@ -1229,7 +1282,7 @@ async fn the_computer_is_used_only_with_consent() {
             _ => {}
         }
     }
-    assert_eq!(asked, ["see the screen", "control the computer"]);
+    assert_eq!(asked, ["see the screen", "control the computer", "control the computer"]);
     // Writing project code without asking says nothing about the mouse.
     *r.shared.approval.write().unwrap() = Approval::Edits;
     r.cmd.send(Cmd::Submit("go".into(), CancellationToken::new())).ok().unwrap();
@@ -1238,15 +1291,36 @@ async fn the_computer_is_used_only_with_consent() {
     let seen = m.seen.lock().unwrap();
     let offered = seen[0]["tools"].to_string().contains("\"computer\"");
     assert_eq!(offered, cfg!(windows), "offered only where it works");
-    let msgs = seen[2]["messages"].to_string();
-    if cfg!(windows) {
-        // A click without coordinates is Safe (it cannot run) and the parse
-        // error is what the model sees, without an approval card.
-        assert!(msgs.contains("give `x` and `y`"), "{msgs}");
-    } else {
-        // The tool is not offered here; a call still fails before parsing.
-        assert!(msgs.contains("cannot be used here"), "{msgs}");
+    assert!(seen[2]["messages"].to_string().contains("declined"), "an unparseable click still asks");
+}
+
+#[tokio::test]
+async fn debug_continue_and_parse_failures_need_approval() {
+    let m = mock(vec![
+        calls(&[
+            ("debug", json!({"action": "continue"})),
+            ("debug", json!({"action": "step"})),
+            ("write_file", json!({"path": "a.txt"})),
+            ("edit_file", json!({"path": "a.txt", "old": "x", "new": "y"})),
+            ("computer", json!({"action": "nonsense"})),
+        ]),
+        text("ok"),
+    ])
+    .await;
+    let mut r = rig(&m, 100_000, BTreeMap::new(), Api::Chat).await;
+    r.cmd.send(Cmd::Submit("go".into(), CancellationToken::new())).ok().unwrap();
+    let mut asked = vec![];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(20), r.ev.recv()).await.expect("stuck").unwrap() {
+            Event::Approve { name, reply, .. } => {
+                asked.push(name);
+                drop(reply.send(Decision::No));
+            }
+            Event::TurnEnd { error, .. } => break assert_eq!(error, None),
+            _ => {}
+        }
     }
+    assert_eq!(asked, ["debug", "debug", "write_file", "edit_file", "computer"]);
 }
 
 #[tokio::test]

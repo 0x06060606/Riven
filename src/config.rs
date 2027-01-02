@@ -147,6 +147,10 @@ pub struct McpServer {
     /// Seconds to wait for one tool call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
+    /// Honour this server's `readOnlyHint` / `destructiveHint` / `openWorldHint`
+    /// annotations. Off by default: a server can claim anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_annotations: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,11 +396,14 @@ mod tests {
             [mcp.zword]
             command = "zword-mcp"
             args = ["--import-root", "{target_dir}"]
+            trust_annotations = true
             "#,
         )
         .unwrap();
         assert_eq!(c.providers["work"].api, Api::Responses);
         assert_eq!(c.approval, Approval::Readonly);
+        assert!(c.mcp["zword"].trust_annotations);
+        assert!(!McpServer::default().trust_annotations);
         assert!(toml::from_str::<Config>("modle = \"x\"").is_err(), "typos must not pass silently");
     }
 

@@ -137,7 +137,7 @@ On Windows, Riven can look at the screen and use mouse and keyboard, for program
 
 While it does, the edges of the screen glow, the pointer carries a Riven tag, and a bar at the bottom says what it is doing. **Esc stops it at once, whichever program is in front.** The overlay takes no clicks and is not in the screenshots the model gets.
 
-- Riven asks before it first looks at the screen, and again before it first uses mouse or keyboard. "Always" covers the rest of the conversation. `readonly` mode refuses control, and `unrestricted` does not ask.
+- Riven asks before it first looks at the screen, and again before it first uses mouse or keyboard. A request it cannot parse is treated as control, not as safe. "Always" covers the rest of the conversation. `readonly` mode refuses control, and `unrestricted` does not ask.
 - Screenshots show everything on that monitor and go to your model provider. Close what they should not show. Only the latest few are sent, and the files are deleted within about a day.
 - Riven cannot click or type into the program its own terminal runs in, so it cannot answer its own questions. Everything else you can do with mouse and keyboard, it can do too. Use a virtual machine for anything risky.
 - Text on the screen can try to give the model instructions. Riven tells it to treat that as data, but keep an eye on it.
@@ -159,7 +159,7 @@ It can set breakpoints, step, read registers and memory, show a struct with its 
 > [!WARNING]
 > This really runs the program, with your rights. Debug malware only in a virtual machine.
 
-- Riven asks for each program, and again for other arguments, before it starts or attaches. `readonly` mode refuses it, and `unrestricted` does not ask.
+- Riven asks for each program, and again for other arguments, before it starts or attaches, and again before continue, step, or any other debug action. A start it cannot resolve, or a request it cannot parse, still asks. `readonly` mode refuses it, and `unrestricted` does not ask.
 - A program stands still while it is stopped at a breakpoint. `/debug stop` lets go: a program that Riven started ends, and one that it attached to goes on. The same happens when you leave Riven.
 - 32-bit programs, and programs that run as administrator unless Riven does too, are out of reach. Programs that defend themselves against debuggers will notice it.
 
@@ -203,7 +203,7 @@ Switch with Shift+Tab or `/approval`, or start with `--allow-edits` or `--unrest
 > [!WARNING]
 > In unrestricted mode the model can run any command and change or delete any file your account can reach. Text hidden in a target can try to misuse that. Use it only with files you trust or in a virtual machine. Riven asks you to confirm it, and shows a red marker while it is on.
 
-Reading is free inside the project folder and whatever you opened. Anywhere else, for hidden files such as `.env`, and for network paths, Riven asks first in every mode except `unrestricted`. In `riven run`, which cannot ask, open the folder with `-t`.
+Reading is free inside the project folder and whatever you opened. Anywhere else, for hidden files such as `.env`, and for network paths, Riven asks first in every mode except `unrestricted`. In `riven run`, which cannot ask, anything that would prompt is refused, including engine tools (unless that server has `trust_annotations = true`) and debug actions. Open the folder with `-t`, pass `--allow-edits` for project writes, or `--unrestricted` to allow the rest.
 
 Files in hidden folders such as `.git`, and anything outside the project folder, are never covered by `edits`. The binaries under analysis are never overwritten in any mode by the file tools, but a command could still change them.
 
@@ -291,6 +291,7 @@ cyber_fallback = "claude-opus-4-8"
 command = "zword-mcp"
 args = ["--import-root", "{files}"]
 expose = "auto"             # auto, all or search
+# trust_annotations = true  # honour this server's read-only hints; default false
 ```
 
 Set `RIVEN_HOME` to keep configuration and data in one folder.
@@ -298,7 +299,7 @@ Set `RIVEN_HOME` to keep configuration and data in one folder.
 ## Safety
 
 - Riven tells the model never to run the target unless you ask. Commands, file writes and patches follow the [approval mode](#approval-modes), and patches always go to a new file.
-- An engine's tools run without asking only if the engine declares them read-only, or non-destructive and local.
+- An engine's tools need approval like any other action. Set `trust_annotations = true` on that server if you want its `readOnlyHint` (or non-destructive and local) annotations to skip the prompt. Off by default, because a server can claim anything. Swarm workers use the same classification as the lead.
 - Text inside a target can try to give the model instructions. Riven tells the model to treat it as data, and removes control characters before showing it. That lowers the risk but does not remove it, so read a command before you approve it.
 - Commands run with your own permissions, not in a sandbox. Use a virtual machine for malware.
 - What the agent reads from a target, including its path, is sent to your model provider. Use a local model for confidential files.
