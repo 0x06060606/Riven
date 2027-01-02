@@ -1238,7 +1238,15 @@ async fn the_computer_is_used_only_with_consent() {
     let seen = m.seen.lock().unwrap();
     let offered = seen[0]["tools"].to_string().contains("\"computer\"");
     assert_eq!(offered, cfg!(windows), "offered only where it works");
-    assert!(seen[2]["messages"].to_string().contains("give `x` and `y`"));
+    let msgs = seen[2]["messages"].to_string();
+    if cfg!(windows) {
+        // A click without coordinates is Safe (it cannot run) and the parse
+        // error is what the model sees, without an approval card.
+        assert!(msgs.contains("give `x` and `y`"), "{msgs}");
+    } else {
+        // The tool is not offered here; a call still fails before parsing.
+        assert!(msgs.contains("cannot be used here"), "{msgs}");
+    }
 }
 
 #[tokio::test]
