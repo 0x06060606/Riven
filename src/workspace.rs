@@ -1057,11 +1057,13 @@ mod tests {
     #[test]
     fn folders_and_names() {
         let (_d, w) = ws();
-        let exe = std::env::current_exe().unwrap();
+        // The test binary is hundreds of megabytes, so three copies would be
+        // parked as on-demand under the folder memory budget.
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/samples/elf-x64.so");
         std::fs::create_dir_all(w.resolve("bin")).unwrap();
         std::fs::create_dir_all(w.resolve("other")).unwrap();
         for f in ["bin/alpha.exe", "bin/beta.exe", "other/beta.exe"] {
-            std::fs::copy(&exe, w.resolve(f)).unwrap();
+            std::fs::copy(&sample, w.resolve(f)).unwrap();
         }
         std::fs::write(w.resolve("notes.md"), "hello").unwrap();
         assert_eq!(w.add_folder(&w.project(), true).unwrap(), 3);
