@@ -205,10 +205,14 @@ impl Action {
     }
 }
 
-/// Who has to agree. A call that cannot be understood fails without any effect.
+/// Who has to agree. A call that cannot be understood still needs approval.
 pub fn risk(args: &Value) -> Risk {
     match Action::parse(args) {
-        Err(_) => Risk::Safe,
+        Err(_) => Risk::Act {
+            what: "Using the computer (the request could not be understood)\nWith mouse and keyboard, Riven can do whatever you can do on this computer. Esc stops it at any time.".into(),
+            scope: CONTROL.into(),
+            edit: false,
+        },
         Ok(a) if a.only_looks() => Risk::Read {
             what: format!("{}\nScreenshots show everything on your screen and are sent to your model provider.", a.say()),
             scope: SEE.into(),
@@ -316,7 +320,8 @@ mod tests {
         let long = format!("{} the end", "x ".repeat(100));
         let Risk::Act { what, scope, edit: false } = r(json!({"action": "type", "text": long})) else { panic!() };
         assert!(scope == CONTROL && what.contains("the end"), "the analyst sees all of the text");
-        assert_eq!(r(json!({"action": "nonsense"})), Risk::Safe);
+        assert!(matches!(r(json!({"action": "nonsense"})), Risk::Act { scope, edit: false, .. } if scope == CONTROL));
+        assert!(matches!(r(json!({"action": "click", "x": 1})), Risk::Act { scope, edit: false, .. } if scope == CONTROL));
     }
 
     #[test]

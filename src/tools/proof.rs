@@ -304,7 +304,7 @@ fn results(out: &str, returns: Returns) -> std::collections::HashMap<usize, Resu
 
 /// The engine tool that can run a function of a target.
 pub fn emulator(t: &Tools) -> Option<String> {
-    t.mcp.all().into_iter().find(|t| t.raw == "emulate_function" && t.safe).map(|t| t.name)
+    t.mcp.all().into_iter().find(|t| t.raw == "emulate_function" && t.claims_safe).map(|t| t.name)
 }
 
 pub async fn run(t: &Tools, args: &Value, cancel: &CancellationToken) -> Result<Output> {

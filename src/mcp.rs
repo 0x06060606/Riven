@@ -39,8 +39,9 @@ pub struct Tool {
     pub name: String,
     pub description: String,
     pub schema: Value,
-    /// May run without asking, going by what the server declares.
-    pub safe: bool,
+    /// The server's own hints say this is read-only or local and non-destructive.
+    /// That skips the prompt only when this server has `trust_annotations`.
+    pub claims_safe: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -325,8 +326,9 @@ impl Hub {
             _ => (name, args),
         };
         match self.find(name) {
-            Some((_, t)) if !t.safe => Risk::Act { what: args.to_string(), scope: name.into(), edit: false },
-            _ => Risk::Safe,
+            Some((s, t)) if t.claims_safe && s.cfg.trust_annotations => Risk::Safe,
+            Some(_) => Risk::Act { what: args.to_string(), scope: name.into(), edit: false },
+            None => Risk::Safe,
         }
     }
 
@@ -603,10 +605,7 @@ impl Server {
                         name: public_name(&self.name, raw),
                         description: t["description"].as_str().or(t["title"].as_str()).unwrap_or_default().into(),
                         schema,
-                        // Engines that keep an analysis cache are not strictly
-                        // read-only, but say that they destroy nothing and stay local.
-                        safe: t["annotations"]["readOnlyHint"] == true
-                            || (t["annotations"]["destructiveHint"] == false && t["annotations"]["openWorldHint"] == false),
+                        claims_safe: annotated_safe(t),
                     });
                 }
                 cursor = v["nextCursor"].clone();
@@ -805,6 +804,13 @@ impl Conn {
     }
 }
 
+/// Whether the server's own hints say this tool is safe. Trusted for skipping
+/// the prompt only when `trust_annotations` is set for that server.
+fn annotated_safe(t: &Value) -> bool {
+    t["annotations"]["readOnlyHint"] == true
+        || (t["annotations"]["destructiveHint"] == false && t["annotations"]["openWorldHint"] == false)
+}
+
 /// Find an executable the way a shell would. On Windows that includes `.cmd`
 /// shims such as `npx`, which process creation alone does not find.
 fn find_program(cmd: &str) -> Result<PathBuf> {
@@ -907,5 +913,15 @@ mod tests {
     fn names_fit_provider_limits() {
         let n = public_name("my server", &"x.y".repeat(40));
         assert!(n.len() <= 64 && n.starts_with("my_server__x_y"));
+    }
+
+    #[test]
+    fn annotations_alone_do_not_make_a_tool_safe() {
+        let read = json!({"annotations": {"readOnlyHint": true}});
+        let local = json!({"annotations": {"destructiveHint": false, "openWorldHint": false}});
+        let none = json!({});
+        let lie = json!({"annotations": {"readOnlyHint": false, "destructiveHint": true}});
+        assert!(annotated_safe(&read) && annotated_safe(&local));
+        assert!(!annotated_safe(&none) && !annotated_safe(&lie));
     }
 }
