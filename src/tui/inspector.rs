@@ -527,7 +527,7 @@ impl Inspector {
         let mut out = vec![self.filter_line(&self.strs.0.clone(), n, b.an.strings.len(), " strings   / filter   x xrefs", t)];
         let aw = addr_width(b);
         for (i, s) in self.strings(b).iter().enumerate().skip(cur.top).take(h) {
-            let used = !b.xrefs_to(s.va, s.va + s.len as u64).is_empty();
+            let used = !b.xrefs_to(s.va, s.va.checked_add(s.len as u64).unwrap_or(s.va)).is_empty();
             let q = b.quoted(*s, w);
             let l = Line::from(vec![
                 Span::styled(format!("{:<aw$} ", format!("{:#x}", s.va)), t.fg(t.addr)),
@@ -662,7 +662,7 @@ impl Inspector {
         o.push(head("Sections"));
         let bar = w.saturating_sub(41).clamp(6, 40);
         for s in &i.sections {
-            let d = &i.data[s.off..s.off + s.fsize];
+            let d = s.file_bytes(&i.data).unwrap_or(&[]);
             let mut l =
                 vec![Span::styled(format!("{:<15}", fit(&clean(s.name.rsplit(',').next().unwrap_or(&s.name)), 14)), t.t())];
             for k in 0..bar {
@@ -765,7 +765,7 @@ fn heat(v: f32, t: &Theme) -> Style {
 }
 
 fn addr_width(b: &Binary) -> usize {
-    let hi = b.img.sections.iter().map(|s| s.va.saturating_add(s.vsize)).max().unwrap_or(0);
+    let hi = b.img.sections.iter().filter_map(|s| s.va.checked_add(s.vsize)).max().unwrap_or(0);
     format!("{hi:#x}").len()
 }
 
