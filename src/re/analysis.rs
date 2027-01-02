@@ -92,7 +92,7 @@ struct Sweep {
 
 fn extents(img: &Image) -> (u64, u64) {
     let lo = img.sections.iter().map(|s| s.va).min().unwrap_or(0);
-    let hi = img.sections.iter().map(|s| s.va + s.vsize).max().unwrap_or(0);
+    let hi = img.sections.iter().map(|s| s.va.saturating_add(s.vsize)).max().unwrap_or(0);
     (lo, hi)
 }
 
@@ -113,7 +113,11 @@ impl Got {
         let named = |n: &str| img.sections.iter().find(|s| s.name == n);
         let plt = named(".got.plt").or(named(".got"))?;
         let got = named(".got").unwrap_or(plt);
-        Some(Got { base: plt.va, lo: got.va.min(plt.va), hi: (plt.va + plt.vsize).max(got.va + got.vsize) })
+        Some(Got {
+            base: plt.va,
+            lo: got.va.min(plt.va),
+            hi: plt.va.saturating_add(plt.vsize).max(got.va.saturating_add(got.vsize)),
+        })
     }
 
     pub fn resolve(self, img: &Image, i: &Instruction) -> Option<u64> {
