@@ -33,6 +33,10 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: rustup default stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # github.job is just "lint", so without this, ubuntu-22.04 would
+          # restore objects built on ubuntu-latest (glibc 2.38+).
+          key: ${{ matrix.os }}
       # rustfmt is the same on every OS; run it once, on Linux.
       - if: runner.os == 'Linux'
         run: cargo fmt --check
@@ -54,4 +58,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: rustup default stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Same as lint: keep 22.04 artifacts off the ubuntu-latest cache.
+          key: ${{ matrix.os }}
       - run: cargo test --locked --no-fail-fast
